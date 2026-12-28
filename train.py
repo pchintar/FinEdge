@@ -68,7 +68,9 @@ def main():
     p.add_argument("--max-steps",type=int,default=-1)
     p.add_argument("--save-steps",type=int,default=250)
     p.add_argument("--seed",type=int,default=42)
-    p.add_argument("--resume",default=None)
+    restart=p.add_mutually_exclusive_group()
+    restart.add_argument("--resume",default=None,help="Resume a Trainer checkpoint and its optimizer/schedule")
+    restart.add_argument("--start-adapter",default=None,help="Warm-start an existing adapter with a fresh optimizer/schedule")
     p.add_argument("--gradient-checkpointing",action="store_true")
     p.add_argument("--answer-only-loss",action="store_true")
     p.add_argument("--liger",action="store_true")
@@ -124,8 +126,10 @@ def main():
     target=targets(model)
     print("Target modules:",len(target),target[:5],flush=True)
     before_init=time.perf_counter()
-    if a.resume:
-        model=PeftModel.from_pretrained(model,a.resume,is_trainable=True)
+    if a.resume or a.start_adapter:
+        source=a.resume or a.start_adapter
+        print(f"Loading trainable adapter from {source}; no EVA recalibration",flush=True)
+        model=PeftModel.from_pretrained(model,source,is_trainable=True)
     else:
         kwargs=dict(r=a.rank,lora_alpha=2*a.rank,lora_dropout=0.,
                     target_modules=target,bias="none",task_type="CAUSAL_LM")
