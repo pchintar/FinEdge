@@ -133,7 +133,7 @@ def main():
     init_seconds=time.perf_counter()-before_init
     model.print_trainable_parameters()
     model.train()
-    trainer=Trainer(model=model,args=TrainingArguments(**cfg),train_dataset=train,
+    trainer=Trainer(model=model,args=training_args,train_dataset=train,
                     eval_dataset=val,data_collator=lambda r:collate(r,tok))
     torch.cuda.reset_peak_memory_stats()
     before_train=time.perf_counter()
