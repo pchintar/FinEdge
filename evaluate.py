@@ -4,7 +4,7 @@ import math
 import time
 from pathlib import Path
 import numpy as np
-from common import MODEL, DORY_MODEL, BASELINE, ADAPTER, read_rows, write_rows, write_json, encode, load_model
+from common import MODEL, DORY_MODEL, BASELINE, ADAPTER, read_rows, write_rows, write_json, encode, load_model, load_tokenizer
 
 def stop_token_ids(tok, model):
     # Chat-turn EOS can differ from the base model's document EOS.
@@ -30,13 +30,13 @@ def split_at_stop(seq, eos_ids):
 def score_model(name,adapter,rows,quant,batch,max_length,max_new,seed):
     import torch
     import torch.nn.functional as F
-    from transformers import AutoTokenizer, set_seed
+    from transformers import set_seed
     from peft import PeftModel
     if name == DORY_MODEL:
         # Native recurrence cache expects unpadded incremental forwards.
         batch=1
     set_seed(seed)
-    tok=AutoTokenizer.from_pretrained(name)
+    tok=load_tokenizer(name)
     pad=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     tok.padding_side="left"
     model=load_model(name,quant)
