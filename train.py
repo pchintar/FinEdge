@@ -70,7 +70,11 @@ def main():
     p.add_argument("--seed",type=int,default=42)
     p.add_argument("--resume",default=None)
     p.add_argument("--gradient-checkpointing",action="store_true")
+    p.add_argument("--answer-only-loss",action="store_true")
+    p.add_argument("--liger",action="store_true")
     a=p.parse_args()
+    if a.answer_only_loss and (a.liger or a.quant):
+        raise ValueError("Use response-only loss separately from Liger and QLoRA.")
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("Use a BF16-capable GPU (e.g. A100, A40, L40S, H100).")
     if a.quant and a.init=="eva":
@@ -106,6 +110,10 @@ def main():
     sig=inspect.signature(TrainingArguments).parameters
     if "group_by_length" in sig: cfg["group_by_length"]=True
     elif "train_sampling_strategy" in sig: cfg["train_sampling_strategy"]="group_by_length"
+    if a.liger:
+        if "use_liger_kernel" not in sig:
+            raise RuntimeError("Installed Transformers lacks Liger integration")
+        cfg["use_liger_kernel"]=True
     training_args=TrainingArguments(**cfg)
     model=load_model(a.model,a.quant)
     model.config.use_cache=False
@@ -133,6 +141,9 @@ def main():
     init_seconds=time.perf_counter()-before_init
     model.print_trainable_parameters()
     model.train()
+    if a.answer_only_loss:
+        from speed import response_trainer
+        Trainer=response_trainer(Trainer)
     trainer=Trainer(model=model,args=training_args,train_dataset=train,
                     eval_dataset=val,data_collator=lambda r:collate(r,tok))
     torch.cuda.reset_peak_memory_stats()
