@@ -3,7 +3,7 @@ import inspect
 import math
 import time
 from pathlib import Path
-from common import MODEL, DORY_MODEL, read_rows, write_json, encode, load_model
+from common import MODEL, DORY_MODEL, read_rows, write_json, encode, load_model, load_tokenizer
 
 def collate(rows,tok):
     import torch
@@ -51,7 +51,7 @@ def main():
     import torch
     from datasets import Dataset
     from torch.utils.data import DataLoader
-    from transformers import AutoTokenizer, Trainer, TrainingArguments, set_seed
+    from transformers import Trainer, TrainingArguments, set_seed
     from peft import LoraConfig, EvaConfig, get_peft_model, initialize_lora_eva_weights, PeftModel, prepare_model_for_kbit_training
     p=argparse.ArgumentParser()
     p.add_argument("--model",default=MODEL)
@@ -99,7 +99,7 @@ def main():
         raise FileExistsError(f"{out} exists; select a fresh --out or pass --resume")
     out.mkdir(parents=True,exist_ok=True)
     start=time.perf_counter()
-    tok=AutoTokenizer.from_pretrained(a.model)
+    tok=load_tokenizer(a.model)
     if tok.pad_token is None: tok.pad_token=tok.eos_token
     tok.padding_side="right"
     train=make_data(read_rows(a.data),tok,a.max_length)
