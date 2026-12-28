@@ -1,5 +1,4 @@
-#!/usr/bin/env bash
-#$ -S /bin/bash
+#!/bin/bash -l
 #$ -cwd
 #$ -N finedge_dory
 #$ -l gpus=1
@@ -31,8 +30,15 @@ mkdir -p "$WORK" "$TMPDIR" "$HF_HUB_CACHE" "$PIP_CACHE_DIR" "$REPO" "$HOME_REPO/
 echo "Dory2 job ${JOB_ID:-manual} on $(hostname -s); output $OUT"
 nvidia-smi
 df -h /scratch "$HOME"
+if ! type module >/dev/null 2>&1; then
+    source /etc/profile
+fi
+type module >/dev/null 2>&1 || { echo "SCC module initialization failed" >&2; exit 127; }
 module load miniconda
 module load academic-ml/fall-2026
+if [[ "$(type -t conda)" != function ]]; then
+    source "$(conda info --base)/etc/profile.d/conda.sh"
+fi
 conda activate fall-2026-pyt
 git -C "$HOME_REPO" archive HEAD | tar -x -C "$REPO"
 echo "FinEdge revision: $(git -C "$HOME_REPO" rev-parse HEAD)"
