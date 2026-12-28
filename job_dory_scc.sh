@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+#$ -S /bin/bash
+#$ -cwd
+#$ -N finedge_dory
+#$ -l gpus=1
+#$ -l gpu_memory=80G
+#$ -l gpu_c=8.0
+#$ -l h_rt=24:00:00
+#$ -pe omp 8
+#$ -j y
+set -eo pipefail
+HOME_REPO="$HOME/FinEdge"
+WORK="/scratch/$USER/finedge"
+SOURCE_NODE="${SOURCE_NODE:-scc-212}"
+SOURCE="/net/$SOURCE_NODE/scratch/$USER/finedge/FinEdge"
+if [[ "$(hostname -s)" == "$SOURCE_NODE" ]]; then SOURCE="$WORK/FinEdge"; fi
+REPO="$WORK/dory-code"
+VENV="$WORK/dory-venv"
+OUT="$HOME_REPO/runs/dory_full"
+MODEL="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
+export FINEDGE_DORY_LOOPS=2
+export HF_HOME="$WORK/hf_cache"
+export HF_HUB_CACHE="$HF_HOME/hub"
+export HF_DATASETS_CACHE="$HF_HOME/datasets"
+export PIP_CACHE_DIR="$WORK/pip_cache"
+export TMPDIR="$WORK/tmp"
+export TRITON_CACHE_DIR="$WORK/dory-triton"
+export OMP_NUM_THREADS=8
+export TOKENIZERS_PARALLELISM=false
+mkdir -p "$WORK" "$TMPDIR" "$HF_HUB_CACHE" "$PIP_CACHE_DIR" "$REPO" "$HOME_REPO/runs" "$TRITON_CACHE_DIR"
+echo "Dory2 job ${JOB_ID:-manual} on $(hostname -s); output $OUT"
+nvidia-smi
+df -h /scratch "$HOME"
+module load miniconda
+module load academic-ml/fall-2026
+conda activate fall-2026-pyt
+git -C "$HOME_REPO" archive HEAD | tar -x -C "$REPO"
+echo "FinEdge revision: $(git -C "$HOME_REPO" rev-parse HEAD)"
+cd "$REPO"
+mkdir -p data
+for f in train.jsonl validation.jsonl manifest.json test256_fresh.jsonl; do
+    if [[ ! -s "data/$f" && -s "$SOURCE/data/$f" ]]; then
+        rsync -a "$SOURCE/data/$f" "data/$f"
+    fi
+done
+if [[ ! -f "$VENV/bin/activate" ]]; then
+    python -m venv --system-site-packages "$VENV"
+fi
+source "$VENV/bin/activate"
+# Resolve an immutable NVIDIA source revision once and reuse it on subsequent jobs.
+PIN="$HOME_REPO/runs/dory_automodel_revision.txt"
+if [[ ! -s "$PIN" ]]; then
+    git ls-remote https://github.com/NVIDIA-NeMo/Automodel.git HEAD | cut -f1 > "$PIN.tmp"
+    grep -Eq '^[a-f0-9]{40}$' "$PIN.tmp"
+    mv "$PIN.tmp" "$PIN"
+fi
+SHA=$(cat "$PIN")
+if [[ ! -s "$VENV/.automodel-$SHA" ]]; then
+    python -m pip install "nemo-automodel[fla] @ git+https://github.com/NVIDIA-NeMo/Automodel.git@$SHA" peft datasets accelerate bert-score
+    python -m pip check || echo "Review package conflict warnings; import and GPU preflight follow."
+    touch "$VENV/.automodel-$SHA"
+fi
+python - <<'PY'
+import torch, transformers, peft, datasets, fla
+from nemo_automodel import NeMoAutoModelForCausalLM
+from nemo_automodel.components.models.dory2 import Dory2ForCausalLM
+assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+assert torch.cuda.device_count()==1, "Expected exactly one scheduler-assigned GPU"
+print("Environment:", torch.__version__, transformers.__version__, peft.__version__)
+PY
+python -m pip freeze > "$HOME_REPO/runs/dory_environment.txt"
+if [[ ! -s data/train.jsonl || ! -s data/validation.jsonl || ! -s data/manifest.json ]]; then
+    python -u prepare.py --revision bbd0e0fc02185b3e8cfd6fba6df04129a4fb3e17
+fi
+python - <<'PY'
+import json
+from pathlib import Path
+m=json.loads(Path("data/manifest.json").read_text())
+for f,n in (("train",169959),("validation",1006)):
+    count=sum(1 for line in Path("data",f+".jsonl").open() if line.strip())
+    assert count==m[f]==n,(f,count,m[f],n)
+print("Cleaned training and validation splits verified.")
+PY
+if [[ -s "$OUT/metrics.json" && -s "$OUT/adapter/adapter_model.safetensors" ]]; then
+    echo "Full Dory run already completed."
+else
+    CKPT=$(python - "$OUT" <<'PY'
+import sys
+from pathlib import Path
+p=Path(sys.argv[1])
+valid=[q for q in p.glob("checkpoint-*") if q.is_dir() and q.name.split("-")[-1].isdigit()
+       and all((q/f).is_file() for f in ("trainer_state.json","optimizer.pt","scheduler.pt","adapter_model.safetensors","rng_state.pth"))]
+print(max(valid,key=lambda q:int(q.name.split("-")[-1])) if valid else "")
+PY
+)
+    START=()
+    if [[ -n "$CKPT" ]]; then
+        START=(--resume "$CKPT")
+    elif [[ -d "$OUT" && -n "$(ls -A "$OUT")" ]]; then
+        mv "$OUT" "$OUT.incomplete-$(date +%Y%m%d-%H%M%S)"
+    fi
+    python -u train.py --model "$MODEL" --data data/train.jsonl --validation data/validation.jsonl \
+        --out "$OUT" --init vanilla --rank 16 --batch 2 --grad-accum 8 --max-length 2048 \
+        --epochs 1 --lr 1e-4 --save-steps 250 --eval-steps 250 "${START[@]}"
+fi
+echo "Final adapter saved in $OUT/adapter"
+# Same validation slice used for Qwen. If available, compare against the
+# identical previously evaluated fresh test sample (no test-based selection).
+python -u evaluate.py --model "$MODEL" --adapter "$OUT/adapter" --data data/validation.jsonl \
+    --limit 128 --batch 1 --no-baseline --out "$HOME_REPO/runs/dory_val128"
+if [[ -s data/test256_fresh.jsonl ]]; then
+    python -u evaluate.py --model "$MODEL" --adapter "$OUT/adapter" --data data/test256_fresh.jsonl \
+        --batch 1 --no-baseline --out "$HOME_REPO/runs/dory_test256_fresh"
+fi
+echo "DONE: Dory training and evaluation; artifacts in shared home."
