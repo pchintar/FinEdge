@@ -1,4 +1,4 @@
-"""Paired CPU generation benchmark for the merged BF16 and GGUF candidates."""
+"""Paired generation benchmark; CPU by default, optional GPU quality screening."""
 import argparse
 from collections import Counter
 from decimal import Decimal
@@ -73,7 +73,7 @@ def benchmark(server, model, rows, args, logfile):
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     command = [server, "-m", model, "--host", "127.0.0.1", "--port", port,
-               "-ngl", 0, "-t", args.threads, "-tb", args.threads, "-np", 1,
+               "-ngl", args.gpu_layers, "-t", args.threads, "-tb", args.threads, "-np", 1,
                "-c", args.ctx, "-b", args.batch, "-ub", args.batch,
                "--no-context-shift", "--override-kv", f"dory2.num_loops=int:{args.loops}"]
     with open(logfile, "w", encoding="utf-8") as log:
@@ -120,7 +120,7 @@ def benchmark(server, model, rows, args, logfile):
     decode = sum(r["decode_ms"] for r in records) / 1000
     nt = sum(r["prompt_tokens"] for r in records)
     prefill = sum(r["prefill_ms"] for r in records) / 1000
-    metrics = dict(model_bytes=model.stat().st_size, n=count, startup_seconds=startup,
+    metrics = dict(model_bytes=model.stat().st_size, n=count, gpu_layers_requested=args.gpu_layers, startup_seconds=startup,
         eval_seconds=elapsed, mean_latency_seconds=elapsed/count,
         decode_tokens_per_second=toks/decode if decode else None,
         prefill_tokens_per_second=nt/prefill if prefill else None,
@@ -139,6 +139,7 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--limit", type=int, default=32, help="0 = all prepared evaluation rows")
     p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--gpu-layers", type=int, default=0, help="0 for CPU deployment benchmark; 999 for GPU quality screening")
     p.add_argument("--loops", type=int, choices=range(1, 5), default=2)
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--batch", type=int, default=512)
@@ -148,7 +149,7 @@ def main():
     p.add_argument("--bertscore", action="store_true", help="Requires bert-score and roberta-large")
     p.add_argument("--score-device", default="cpu")
     a = p.parse_args()
-    if a.limit < 0 or min(a.threads, a.ctx, a.batch, a.max_new_tokens) < 1 or a.batch > a.ctx:
+    if a.limit < 0 or a.gpu_layers < 0 or min(a.threads, a.ctx, a.batch, a.max_new_tokens) < 1 or a.batch > a.ctx:
         p.error("Invalid benchmark parameters")
     llama = runtime(a.llama)
     rows = read_rows(a.data)
@@ -190,7 +191,7 @@ def main():
                 if label != "bf16":
                     paired[label] = bootstrap([r["bertscore_f1"] for r in rr], base, a.seed)
     write_json(out/"results.json", dict(args=vars(a), metrics=metrics, paired_bertscore_vs_bf16=paired,
-        note="BERTScore and numeric token overlap are proxies, not financial factual accuracy. CPU RSS includes runtime state; file size is weights on disk."))
+        note="BERTScore and numeric token overlap are proxies, not financial factual accuracy. Host RSS includes runtime state but excludes GPU memory; only --gpu-layers 0 measures CPU-only inference. File size is weights on disk."))
     print(json.dumps(metrics, indent=2))
 
 
