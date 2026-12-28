@@ -5,6 +5,7 @@ from pathlib import Path
 
 DATASET = "FinLang/investopedia-instruction-tuning-dataset"
 MODEL = "Qwen/Qwen3.5-9B"
+DORY_MODEL = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
 BASELINE = "Qwen/Qwen2.5-7B-Instruct"
 ADAPTER = "xczou/qwen2.5-7b-financial-lora"
 SYSTEM = "You are a financial expert."
@@ -44,12 +45,21 @@ def encode(tok, row, max_length=1024, include_eos=True):
     if tok.eos_token_id is None:
         raise ValueError("Tokenizer has no EOS")
     if include_eos:
-        a += [tok.eos_token_id]
+        eos = tok.eos_token_id
+        if "dory2.0" in str(tok.name_or_path).lower():
+            from dory_backend import turn_eos
+            eos = turn_eos(tok)
+        a += [eos]
     if len(p) + len(a) > max_length:
         return None
     return {"input_ids":p+a,"labels":[-100]*len(p)+a,"prompt_ids":p}
 
 def load_model(name, quant=False):
+    if name == DORY_MODEL:
+        if quant:
+            raise ValueError("Dory2 uses BF16, not QLoRA.")
+        from dory_backend import load_dory
+        return load_dory(name)
     import torch
     from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoConfig, BitsAndBytesConfig
     cfg = AutoConfig.from_pretrained(name)
