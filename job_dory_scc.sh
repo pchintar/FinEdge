@@ -24,6 +24,8 @@ export HF_DATASETS_CACHE="$HF_HOME/datasets"
 export PIP_CACHE_DIR="$WORK/pip_cache"
 export TMPDIR="$WORK/tmp"
 export TRITON_CACHE_DIR="$WORK/dory-triton"
+# Reuse upstream FLA kernel configurations where available before autotuning.
+export FLA_CACHE_MODE=full
 export OMP_NUM_THREADS=8
 export TOKENIZERS_PARALLELISM=false
 mkdir -p "$WORK" "$TMPDIR" "$HF_HUB_CACHE" "$PIP_CACHE_DIR" "$REPO" "$HOME_REPO/runs" "$TRITON_CACHE_DIR"
@@ -90,6 +92,7 @@ assert torch.cuda.device_count()==1, "Expected exactly one scheduler-assigned GP
 print("Environment:", torch.__version__, transformers.__version__, peft.__version__)
 PY
 python -m pip freeze > "$HOME_REPO/runs/dory_environment.txt"
+python -u -c 'from dory_backend import probe_gdp; probe_gdp()'
 if [[ ! -s data/train.jsonl || ! -s data/validation.jsonl || ! -s data/manifest.json ]]; then
     python -u prepare.py --revision bbd0e0fc02185b3e8cfd6fba6df04129a4fb3e17
 fi
