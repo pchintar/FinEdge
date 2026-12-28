@@ -8,6 +8,22 @@ from common import MODEL, read_rows, write_json, load_model, encode
 from train import collate
 from speed import answer_only_loss
 
+def gradient_stats(ref,other):
+    import torch
+    import math
+    rr=oo=ro=dd=0.
+    for i in range(0,ref.numel(),1_000_000):
+        x=ref[i:i+1_000_000].double()
+        y=other[i:i+1_000_000].double()
+        rr+=float(torch.dot(x,x))
+        oo+=float(torch.dot(y,y))
+        ro+=float(torch.dot(x,y))
+        d=x-y
+        dd+=float(torch.dot(d,d))
+    if rr==0 or oo==0:
+        raise ValueError("Zero gradient; cannot compare directions")
+    return math.sqrt(dd/rr),max(-1.,min(1.,ro/math.sqrt(rr*oo)))
+
 def main():
     import torch
     from transformers import AutoTokenizer, set_seed
@@ -19,6 +35,7 @@ def main():
     p.add_argument("--repeats",type=int,default=3)
     p.add_argument("--warmup",type=int,default=1)
     p.add_argument("--seed",type=int,default=42)
+    p.add_argument("--batch-sizes",type=int,nargs="+",default=[2,4,8,16])
     a=p.parse_args()
     set_seed(a.seed)
     torch.backends.cuda.matmul.allow_tf32=True
@@ -52,18 +69,20 @@ def main():
     model.gradient_checkpointing_disable()
     base_loss,base_grad=iteration(2,"stock",True)
     new_loss,new_grad=iteration(2,"answer",True)
-    norm=float(base_grad.norm())
-    rel=float((base_grad-new_grad).norm())/max(norm,1e-12)
-    cosine=float(torch.nn.functional.cosine_similarity(base_grad,new_grad,dim=0))
+    rel,cosine=gradient_stats(base_grad,new_grad)
     gate=dict(stock_loss=base_loss,answer_loss=new_loss,abs_loss_delta=abs(base_loss-new_loss),
               gradient_rel_l2=rel,gradient_cosine=cosine)
     gate["passed"]=gate["abs_loss_delta"]<=.005 and rel<=.03 and cosine>=.999
     print("Correctness:",gate,flush=True)
     del new_grad
     results=[]
-    cases=[(2,True,"stock"),(2,False,"stock"),(4,False,"stock"),(8,False,"stock"),(16,False,"stock")]
-    if gate["passed"]:
-        cases.extend((b,False,"answer") for b in (2,4,8,16))
+    if any(b<1 or 16%b for b in a.batch_sizes):
+        raise ValueError("Every batch size must divide 16")
+    cases=[(2,True,"stock")]
+    for b in a.batch_sizes:
+        cases.append((b,False,"stock"))
+        if gate["passed"]: cases.append((b,False,"answer"))
+    stock_ref=None
     for batch,ckpt,mode in cases:
         model.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
@@ -71,10 +90,18 @@ def main():
         else: model.gradient_checkpointing_disable()
         try:
             check_loss,check_grad=iteration(batch,mode,True)
-            check_rel=float((base_grad-check_grad).norm())/max(norm,1e-12)
-            check_cos=float(torch.nn.functional.cosine_similarity(base_grad,check_grad,dim=0))
+            check_rel,check_cos=gradient_stats(base_grad,check_grad)
+            if mode=="stock" and not ckpt:
+                stock_ref=(batch,check_loss,check_grad)
+            same_rel=same_cos=same_delta=None
+            if mode=="answer":
+                if stock_ref is None or stock_ref[0]!=batch:
+                    raise RuntimeError("No matching stock reference")
+                same_rel,same_cos=gradient_stats(stock_ref[2],check_grad)
+                same_delta=abs(check_loss-stock_ref[1])
             del check_grad
-            equivalent=abs(check_loss-base_loss)<=.005 and check_rel<=.03 and check_cos>=.999
+            equivalent=(abs(check_loss-base_loss)<=.005 and check_rel<=.03 and check_cos>=.999)
+            same_shape_pass=(same_delta<=.005 and same_rel<=.03 and same_cos>=.999) if mode=="answer" else None
             for _ in range(a.warmup): iteration(batch,mode)
             torch.cuda.reset_peak_memory_stats()
             times=[]
@@ -87,7 +114,9 @@ def main():
             result=dict(batch=batch,checkpointing=ckpt,mode=mode,seconds=sec,
                         examples_per_second=16/sec,tokens_per_second=tokens/sec,
                         peak_gib=torch.cuda.max_memory_allocated()/2**30,loss=loss,
-                        gradient_rel_l2=check_rel,gradient_cosine=check_cos,equivalent=equivalent)
+                        gradient_rel_l2=check_rel,gradient_cosine=check_cos,equivalent=equivalent,
+                        same_shape_loss_delta=same_delta,same_shape_gradient_rel_l2=same_rel,
+                        same_shape_gradient_cosine=same_cos,same_shape_pass=same_shape_pass)
         except torch.OutOfMemoryError:
             result=dict(batch=batch,checkpointing=ckpt,mode=mode,error="CUDA OOM")
         results.append(result)
@@ -100,8 +129,9 @@ def main():
         except md.PackageNotFoundError: packages[name]=None
     valid=[r for r in results if r.get("equivalent")]
     best=max(valid,key=lambda r:r["tokens_per_second"]) if valid else None
-    print("Fastest equivalent:",best,flush=True)
+    print("Fastest within cross-batch numerical gate:",best,flush=True)
+    print("Cross-batch differences are separate from same-shape response-only correctness.",flush=True)
     write_json(a.out,dict(best=best,gpu=torch.cuda.get_device_name(),args=vars(a),packages=packages,
                           input_tokens=tokens,answer_tokens=n,correctness=gate,results=results,
-                          note="Forward/backward only; no optimizer update; use actual training timing for final claim."))
+                          note="Forward/backward only; no optimizer update. Cross-shape BF16 reductions can differ; same-shape comparisons isolate the response-only loss change. Use actual training and held-out validation for final claim."))
 if __name__=="__main__": main()
