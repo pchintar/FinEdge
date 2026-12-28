@@ -36,10 +36,13 @@ def load_dory(name):
     loops=int(os.environ.get("FINEDGE_DORY_LOOPS","2"))
     if not 1<=loops<=4:
         raise ValueError("Dory2 loops must be in 1..4")
+    checkpoint_group=int(os.environ.get("FINEDGE_DORY_CHECKPOINT_GROUP","4"))
+    if checkpoint_group<0:
+        raise ValueError("Dory2 checkpoint group must be nonnegative")
     model=NeMoAutoModelForCausalLM.from_pretrained(
         name,dtype=torch.bfloat16,
         backend=BackendConfig(attn="sdpa",linear="torch",gated_delta_product="fla",compile_norm=False),
-        checkpoint_group_size=4)
+        checkpoint_group_size=checkpoint_group)
     if model.config.model_type!="dory2":
         raise RuntimeError(f"Wrong implementation: {type(model)}")
     model.config.n_recurrent_loops=loops
@@ -62,6 +65,20 @@ def dory_targets(model):
     print("Dory2 LoRA targets:",names,flush=True)
     return names
 
+def dory_loss(model,inputs,num_items_in_batch=None,answer_only=False):
+    if answer_only:
+        from speed import answer_only_loss
+        return answer_only_loss(model,inputs,num_items_in_batch),None
+    import torch.nn.functional as F
+    labels=inputs["labels"]
+    out=model(**{k:v for k,v in inputs.items() if k!="labels"},use_cache=False)
+    shifted=labels[:,1:]
+    selected=shifted.ne(-100)
+    logits=out.logits[:,:-1][selected].float()
+    loss=F.cross_entropy(logits,shifted[selected],reduction="sum")
+    denominator=selected.sum() if num_items_in_batch is None else num_items_in_batch
+    return loss/denominator,out
+
 def dory_trainer(base):
     # The native loss is an average per microbatch and does not consume
     # Trainer's num_items_in_batch; normalize explicitly over answer tokens.
@@ -71,15 +88,9 @@ def dory_trainer(base):
             super().__init__(*args,**kwargs)
             self.model_accepts_loss_kwargs=True
         def compute_loss(self,model,inputs,return_outputs=False,num_items_in_batch=None):
-            labels=inputs["labels"]
-            out=model(**{k:v for k,v in inputs.items() if k!="labels"},use_cache=False)
-            shifted=labels[:,1:]
-            selected=shifted.ne(-100)
-            logits=out.logits[:,:-1][selected].float()
-            loss=F.cross_entropy(logits,shifted[selected],reduction="sum")
-            denominator=selected.sum() if num_items_in_batch is None else num_items_in_batch
-            loss=loss/denominator
-            return (loss,out) if return_outputs else loss
+            loss,out=dory_loss(model,inputs,num_items_in_batch,
+                answer_only=os.environ.get("FINEDGE_DORY_ANSWER_ONLY","0")=="1")
+            return (loss,out if out is not None else {"loss":loss}) if return_outputs else loss
     return DoryTrainer
 
 def preflight(model,tok,train,batch,collate):
@@ -100,10 +111,7 @@ def preflight(model,tok,train,batch,collate):
     x={k:v.to("cuda") for k,v in collate([train[i] for i in longest],tok).items()}
     model.train()
     with torch.autocast("cuda",dtype=torch.bfloat16):
-        o=model(input_ids=x["input_ids"],attention_mask=x["attention_mask"],use_cache=False)
-        y=x["labels"][:,1:]
-        mask=y.ne(-100)
-        loss=F.cross_entropy(o.logits[:,:-1][mask].float(),y[mask])
+        loss,o=dory_loss(model,x,answer_only=os.environ.get("FINEDGE_DORY_ANSWER_ONLY","0")=="1")
     if not torch.isfinite(loss):
         raise RuntimeError("Nonfinite Dory2 loss")
     loss.backward()
@@ -112,7 +120,7 @@ def preflight(model,tok,train,batch,collate):
         raise RuntimeError("Dory2 LoRA gradient check failed")
     print(f"Dory2 backward PASS; loss={loss.item():.6f}; peak GiB={torch.cuda.max_memory_allocated()/2**30:.2f}",flush=True)
     model.zero_grad(set_to_none=True)
-    del o,x,y,mask,loss,grads
+    del o,x,loss,grads
     torch.cuda.empty_cache()
     model.eval()
     with torch.inference_mode():
