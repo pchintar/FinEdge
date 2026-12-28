@@ -46,13 +46,20 @@ def encode(tok, row, max_length=1024, include_eos=True):
         raise ValueError("Tokenizer has no EOS")
     if include_eos:
         eos = tok.eos_token_id
-        if "dory2.0" in str(getattr(tok,"name_or_path","")).lower():
+        if getattr(tok,"_finedge_dory",False) or "dory2.0" in str(getattr(tok,"name_or_path","")).lower():
             from dory_backend import turn_eos
             eos = turn_eos(tok)
         a += [eos]
     if len(p) + len(a) > max_length:
         return None
     return {"input_ids":p+a,"labels":[-100]*len(p)+a,"prompt_ids":p}
+
+def load_tokenizer(name):
+    if name == DORY_MODEL:
+        from dory_backend import load_dory_tokenizer
+        return load_dory_tokenizer(name)
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(name)
 
 def load_model(name, quant=False):
     if name == DORY_MODEL:
