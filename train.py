@@ -67,6 +67,7 @@ def main():
     p.add_argument("--epochs",type=float,default=1.)
     p.add_argument("--max-steps",type=int,default=-1)
     p.add_argument("--save-steps",type=int,default=250)
+    p.add_argument("--eval-steps",type=int,default=0,help="Periodic validation and restore lowest validation-loss checkpoint")
     p.add_argument("--seed",type=int,default=42)
     restart=p.add_mutually_exclusive_group()
     restart.add_argument("--resume",default=None,help="Resume a Trainer checkpoint and its optimizer/schedule")
@@ -109,6 +110,11 @@ def main():
              warmup_steps=warmup_steps,lr_scheduler_type="cosine",optim="adamw_torch",
              gradient_checkpointing=a.gradient_checkpointing,
              remove_unused_columns=False,report_to="none",seed=a.seed)
+    if a.eval_steps<0 or (a.eval_steps and a.save_steps%a.eval_steps):
+        raise ValueError("--save-steps must be a multiple of --eval-steps")
+    if a.eval_steps:
+        cfg.update(eval_strategy="steps",eval_steps=a.eval_steps,load_best_model_at_end=True,
+                   metric_for_best_model="eval_loss",greater_is_better=False)
     sig=inspect.signature(TrainingArguments).parameters
     if "group_by_length" in sig: cfg["group_by_length"]=True
     elif "train_sampling_strategy" in sig: cfg["train_sampling_strategy"]="group_by_length"
@@ -166,6 +172,7 @@ def main():
                 answer_tokens_per_epoch=answer_tokens,init_seconds=init_seconds,
                 train_seconds=train_seconds,total_seconds=time.perf_counter()-start,
                 peak_init_gpu_bytes=peak_init,peak_train_gpu_bytes=peak,train_metrics=result.metrics,validation_metrics=metrics,
+                best_checkpoint=trainer.state.best_model_checkpoint,best_validation_loss=trainer.state.best_metric,
                 trainable_params=sum(p.numel() for p in model.parameters() if p.requires_grad),
                 target_modules=target)
     write_json(out/"metrics.json",report)
