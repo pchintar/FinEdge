@@ -127,17 +127,16 @@ From an SCC login node:
 ```bash
 cd ~/FinEdge
 git pull --ff-only
-qsub job_dory_scc.sh
+ROOT="/net/scc-212/scratch/$USER/finedge/dory-runs"
+mkdir -p "$ROOT/logs"
+qsub -q a100 -o "$ROOT/logs/" -v FINEDGE_DORY_BATCH=16,FINEDGE_DORY_CHECKPOINT_GROUP=0,FINEDGE_DORY_ANSWER_ONLY=1 job_dory_scc.sh
 qstat -u "$USER"
 ```
 
 The scheduler owns the job; disconnecting SSH does not stop it. The job
 requests one 80 GB GPU for up to 24 hours, uses a separate node-local virtual
 environment, and restores the latest complete optimizer checkpoint on
-resubmission. Output and checkpoints are in shared home:
-`~/FinEdge/runs/dory_full/` (ensure sufficient home quota). Validation is saved
-to `runs/dory_val128/`, and the exact previously used test sample, if available,
-to `runs/dory_test256_fresh/`. The job logs the NeMo source revision and installed
+resubmission. Output, checkpoints and logs are in `/net/scc-212/scratch/$USER/finedge/dory-runs/` (node-local scratch mounted across SCC). Validation is saved to `dory_val128/` and the previous test sample, if available, to `dory_test256_fresh/`. Back up the final adapter externally; scratch is not permanent. The optimized configuration was benchmarked on an A100 at 0.538 seconds per optimizer step versus 4.395 seconds for the original configuration, with all examples preserved and BF16 gradient relative L2 difference 3.59%. The job logs the NeMo source revision and installed
 versions. If the original cleaned scratch dataset is unavailable, it reconstructs
 the pinned split and verifies the expected counts. Dory requires the native
 backend when loading its adapter for inference.
