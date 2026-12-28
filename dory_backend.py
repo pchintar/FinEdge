@@ -124,3 +124,30 @@ def preflight(model,tok,train,batch,collate):
             raise RuntimeError("Dory2 generation produced no tokens")
     print("Dory2 cached generation PASS; prompt and turn EOS validated.",flush=True)
     model.train()
+
+def probe_gdp():
+    """Exercise the same grouped FLA kernel before loading the 4B checkpoint."""
+    import torch
+    import triton
+    from nemo_automodel.components.models.dory2.gdp import gated_delta_product
+    print(f"GDP probe: {torch.cuda.get_device_name()}, Triton {triton.__version__}",flush=True)
+    torch.manual_seed(42)
+    # Dory2: 8 key heads, 96 value heads, 64/32 head dimensions,
+    # 3 Householder updates per token, variable-length packed sequences.
+    for lengths in ((127,193),(1023,2047)):
+        tokens=sum(lengths)
+        def leaf(shape, dtype=torch.bfloat16):
+            return torch.randn(shape,device="cuda",dtype=dtype).requires_grad_()
+        q=leaf((tokens,8,64))
+        k=leaf((3*tokens,8,64))
+        v=leaf((3*tokens,96,32))
+        g=(-torch.rand((tokens,96),device="cuda")).requires_grad_()
+        beta=torch.rand((3*tokens,96),device="cuda",dtype=torch.bfloat16).requires_grad_()
+        cu=torch.tensor([0,lengths[0],tokens],device="cuda",dtype=torch.int32)
+        out,_=gated_delta_product(q,k,v,g,beta,cu,kernel="fla")
+        out.float().square().mean().backward()
+        torch.cuda.synchronize()
+        if not torch.isfinite(out).all() or any(x.grad is None or not torch.isfinite(x.grad).all() for x in (q,k,v,g,beta)):
+            raise RuntimeError("Dory2 grouped FLA probe returned nonfinite output or gradient")
+        print(f"GDP probe PASS: packed lengths {lengths}",flush=True)
+        del q,k,v,g,beta,cu,out
