@@ -7,11 +7,32 @@ def turn_eos(tok):
         raise RuntimeError("Unexpected Dory2 chat EOS; inspect the checkpoint tokenizer.")
     return token
 
+def register_dory_config():
+    # Transformers does not know that Dory2's layer_types include MLP-only
+    # layers. NVIDIA's config overrides the generic validator appropriately.
+    from transformers import AutoConfig
+    from nemo_automodel.components.models.dory2.config import Dory2Config
+    AutoConfig.register("dory2",Dory2Config,exist_ok=True)
+    return Dory2Config
+
+def load_dory_tokenizer(name):
+    from transformers import AutoTokenizer
+    cls=register_dory_config()
+    config=cls.from_pretrained(name)
+    tok=AutoTokenizer.from_pretrained(name,config=config,trust_remote_code=False)
+    tok._finedge_dory=True
+    turn_eos(tok)
+    if not tok.chat_template:
+        raise RuntimeError("Dory2 checkpoint tokenizer has no chat template")
+    print(f"Dory2 tokenizer loaded: {type(tok).__name__}; chat EOS={turn_eos(tok)}",flush=True)
+    return tok
+
 def load_dory(name):
     import torch
     from transformers import GenerationConfig
     from nemo_automodel import NeMoAutoModelForCausalLM
     from nemo_automodel.components.models.common import BackendConfig
+    register_dory_config()
     loops=int(os.environ.get("FINEDGE_DORY_LOOPS","2"))
     if not 1<=loops<=4:
         raise ValueError("Dory2 loops must be in 1..4")
