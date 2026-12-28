@@ -34,12 +34,27 @@ if ! type module >/dev/null 2>&1; then
     source /etc/profile
 fi
 type module >/dev/null 2>&1 || { echo "SCC module initialization failed" >&2; exit 127; }
+# SCC's miniconda module sources mamba.sh, whose optional function exports
+# can return nonzero in a noninteractive shell. Verify the actual environment
+# instead of letting errexit terminate the job on these initialization warnings.
+set +e
+echo "Loading SCC miniconda module..."
 module load miniconda
+echo "Loading SCC academic-ml module..."
 module load academic-ml/fall-2026
 if [[ "$(type -t conda)" != function ]]; then
-    source "$(conda info --base)/etc/profile.d/conda.sh"
+    CONDA_BASE=$(conda info --base)
+    if [[ -n "$CONDA_BASE" && -r "$CONDA_BASE/etc/profile.d/conda.sh" ]]; then
+        source "$CONDA_BASE/etc/profile.d/conda.sh"
+    fi
 fi
+echo "Activating fall-2026-pyt..."
 conda activate fall-2026-pyt
+set -e
+module is-loaded miniconda || { echo "miniconda module not loaded" >&2; exit 1; }
+module is-loaded academic-ml/fall-2026 || { echo "academic-ml module not loaded" >&2; exit 1; }
+[[ "${CONDA_DEFAULT_ENV:-}" == "fall-2026-pyt" || "${CONDA_PREFIX:-}" == */fall-2026-pyt ]] || { echo "Conda activation failed" >&2; exit 1; }
+python -c 'import sys, torch; print("SCC Python",sys.executable,"PyTorch",torch.__version__); assert torch.cuda.is_available()'
 git -C "$HOME_REPO" archive HEAD | tar -x -C "$REPO"
 echo "FinEdge revision: $(git -C "$HOME_REPO" rev-parse HEAD)"
 cd "$REPO"
