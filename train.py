@@ -1,5 +1,6 @@
 import argparse
 import inspect
+import math
 import time
 from pathlib import Path
 from common import MODEL, read_rows, write_json, encode, load_model
@@ -90,6 +91,22 @@ def main():
     tok.padding_side="right"
     train=make_data(read_rows(a.data),tok,a.max_length)
     val=make_data(read_rows(a.validation),tok,a.max_length)
+    steps_per_epoch=math.ceil(len(train)/(a.batch*a.grad_accum))
+    total_steps=a.max_steps if a.max_steps>0 else math.ceil(a.epochs*steps_per_epoch)
+    warmup_steps=math.ceil(.03*total_steps)
+    cfg=dict(output_dir=str(out),per_device_train_batch_size=a.batch,
+             per_device_eval_batch_size=a.batch,gradient_accumulation_steps=a.grad_accum,
+             learning_rate=a.lr,num_train_epochs=a.epochs,max_steps=a.max_steps,
+             bf16=not a.quant,fp16=a.quant,tf32=True,logging_steps=10,
+             save_strategy="steps",save_steps=a.save_steps,save_total_limit=2,
+             eval_strategy="no",prediction_loss_only=True,
+             warmup_steps=warmup_steps,lr_scheduler_type="cosine",optim="adamw_torch",
+             gradient_checkpointing=a.gradient_checkpointing,
+             remove_unused_columns=False,report_to="none",seed=a.seed)
+    sig=inspect.signature(TrainingArguments).parameters
+    if "group_by_length" in sig: cfg["group_by_length"]=True
+    elif "train_sampling_strategy" in sig: cfg["train_sampling_strategy"]="group_by_length"
+    training_args=TrainingArguments(**cfg)
     model=load_model(a.model,a.quant)
     model.config.use_cache=False
     if hasattr(model.config,"text_config"):
@@ -116,18 +133,6 @@ def main():
     init_seconds=time.perf_counter()-before_init
     model.print_trainable_parameters()
     model.train()
-    cfg=dict(output_dir=str(out),per_device_train_batch_size=a.batch,
-             per_device_eval_batch_size=a.batch,gradient_accumulation_steps=a.grad_accum,
-             learning_rate=a.lr,num_train_epochs=a.epochs,max_steps=a.max_steps,
-             bf16=not a.quant,fp16=a.quant,tf32=True,logging_steps=10,
-             save_strategy="steps",save_steps=a.save_steps,save_total_limit=2,
-             eval_strategy="no",prediction_loss_only=True,
-             warmup_ratio=.03,lr_scheduler_type="cosine",optim="adamw_torch",
-             gradient_checkpointing=a.gradient_checkpointing,
-             remove_unused_columns=False,report_to="none",seed=a.seed)
-    sig=inspect.signature(TrainingArguments).parameters
-    if "group_by_length" in sig: cfg["group_by_length"]=True
-    elif "train_sampling_strategy" in sig: cfg["train_sampling_strategy"]="group_by_length"
     trainer=Trainer(model=model,args=TrainingArguments(**cfg),train_dataset=train,
                     eval_dataset=val,data_collator=lambda r:collate(r,tok))
     torch.cuda.reset_peak_memory_stats()
