@@ -12,11 +12,15 @@ HOME_REPO="$HOME/FinEdge"
 WORK="/scratch/$USER/finedge"
 SOURCE_NODE="${SOURCE_NODE:-scc-212}"
 SOURCE="/net/$SOURCE_NODE/scratch/$USER/finedge/FinEdge"
-if [[ "$(hostname -s)" == "$SOURCE_NODE" ]]; then SOURCE="$WORK/FinEdge"; fi
+RESULTS="/net/$SOURCE_NODE/scratch/$USER/finedge/dory-runs"
+if [[ "$(hostname -s)" == "$SOURCE_NODE" ]]; then
+    SOURCE="$WORK/FinEdge"
+    RESULTS="$WORK/dory-runs"
+fi
 REPO="$WORK/dory-code"
 if [[ "${FINEDGE_DORY_BENCH:-0}" == "1" ]]; then REPO="$WORK/dory-bench-${JOB_ID:-manual}"; fi
 VENV="$WORK/dory-venv"
-OUT="$HOME_REPO/runs/dory_full"
+OUT="$RESULTS/dory_full"
 MODEL="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
 export FINEDGE_DORY_LOOPS=2
 export FINEDGE_DORY_CHECKPOINT_GROUP="${FINEDGE_DORY_CHECKPOINT_GROUP:-4}"
@@ -28,16 +32,21 @@ export HF_HOME="$WORK/hf_cache"
 export HF_HUB_CACHE="$HF_HOME/hub"
 export HF_DATASETS_CACHE="$HF_HOME/datasets"
 export PIP_CACHE_DIR="$WORK/pip_cache"
+export XDG_CACHE_HOME="$WORK/xdg-cache"
+export TORCH_HOME="$WORK/torch-cache"
+export PYTHONFAULTHANDLER=1
 export TMPDIR="$WORK/tmp"
 export TRITON_CACHE_DIR="$WORK/dory-triton"
 # Reuse upstream FLA kernel configurations where available before autotuning.
 export FLA_CACHE_MODE=full
 export OMP_NUM_THREADS=8
 export TOKENIZERS_PARALLELISM=false
-mkdir -p "$WORK" "$TMPDIR" "$HF_HUB_CACHE" "$PIP_CACHE_DIR" "$REPO" "$HOME_REPO/runs" "$TRITON_CACHE_DIR"
+mkdir -p "$WORK" "$TMPDIR" "$HF_HUB_CACHE" "$PIP_CACHE_DIR" "$REPO" "$RESULTS" "$RESULTS/logs" "$TRITON_CACHE_DIR" "$XDG_CACHE_HOME" "$TORCH_HOME"
 echo "Dory2 job ${JOB_ID:-manual} on $(hostname -s); output $OUT"
 nvidia-smi
-df -h /scratch "$HOME"
+df -h /scratch "$RESULTS"
+FREE_KB=$(df -Pk "$RESULTS" | awk 'END {print $4}')
+[[ "$FREE_KB" -ge 3145728 ]] || { echo "Insufficient checkpoint storage (<3 GiB free)" >&2; exit 1; }
 if ! type module >/dev/null 2>&1; then
     source /etc/profile
 fi
@@ -76,15 +85,10 @@ if [[ ! -f "$VENV/bin/activate" ]]; then
     python -m venv --system-site-packages "$VENV"
 fi
 source "$VENV/bin/activate"
-# Resolve an immutable NVIDIA source revision once and reuse it on subsequent jobs.
-PIN="$HOME_REPO/runs/dory_automodel_revision.txt"
-if [[ ! -s "$PIN" ]]; then
-    git ls-remote https://github.com/NVIDIA-NeMo/Automodel.git HEAD | cut -f1 > "$PIN.tmp"
-    grep -Eq '^[a-f0-9]{40}$' "$PIN.tmp"
-    mv "$PIN.tmp" "$PIN"
-fi
-SHA=$(cat "$PIN")
-if [[ ! -s "$VENV/.automodel-$SHA" ]]; then
+# Reuse the exact NVIDIA revision that passed the SCC training and speed tests.
+SHA=0a520e6778e499d80f2170d2300cdcf307e19942
+printf '%s\n' "$SHA" > "$RESULTS/dory_automodel_revision.txt"
+if [[ ! -f "$VENV/.automodel-$SHA" ]]; then
     python -m pip install "nemo-automodel[fla] @ git+https://github.com/NVIDIA-NeMo/Automodel.git@$SHA" peft datasets accelerate bert-score
     python -m pip check || echo "Review package conflict warnings; import and GPU preflight follow."
     touch "$VENV/.automodel-$SHA"
@@ -97,7 +101,7 @@ assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()
 assert torch.cuda.device_count()==1, "Expected exactly one scheduler-assigned GPU"
 print("Environment:", torch.__version__, transformers.__version__, peft.__version__)
 PY
-python -m pip freeze > "$HOME_REPO/runs/dory_environment.txt"
+python -m pip freeze > "$RESULTS/dory_environment_${JOB_ID:-manual}.txt"
 python -u -c 'from dory_backend import probe_gdp; probe_gdp()'
 if [[ ! -s data/train.jsonl || ! -s data/validation.jsonl || ! -s data/manifest.json ]]; then
     python -u prepare.py --revision bbd0e0fc02185b3e8cfd6fba6df04129a4fb3e17
@@ -112,18 +116,30 @@ for f,n in (("train",169959),("validation",1006)):
 print("Cleaned training and validation splits verified.")
 PY
 if [[ "${FINEDGE_DORY_BENCH:-0}" == "1" ]]; then
-    python -u bench_dory.py --out "$HOME_REPO/runs/dory_speed_${JOB_ID:-manual}.json"
+    python -u bench_dory.py --out "$RESULTS/dory_speed_${JOB_ID:-manual}.json"
     exit 0
 fi
 if [[ -s "$OUT/metrics.json" && -s "$OUT/adapter/adapter_model.safetensors" ]]; then
     echo "Full Dory run already completed."
 else
     CKPT=$(python - "$OUT" <<'PY'
-import sys
+import sys,json,zipfile
 from pathlib import Path
+from safetensors import safe_open
 p=Path(sys.argv[1])
-valid=[q for q in p.glob("checkpoint-*") if q.is_dir() and q.name.split("-")[-1].isdigit()
-       and all((q/f).is_file() for f in ("trainer_state.json","optimizer.pt","scheduler.pt","adapter_model.safetensors","rng_state.pth"))]
+def complete(q):
+    if not q.is_dir() or not q.name.split("-")[-1].isdigit(): return False
+    try:
+        if any((q/f).stat().st_size<=0 for f in ("trainer_state.json","optimizer.pt","scheduler.pt","adapter_model.safetensors","rng_state.pth")): return False
+        if json.loads((q/"trainer_state.json").read_text())["global_step"]!=int(q.name.split("-")[-1]): return False
+        if not all(zipfile.is_zipfile(q/f) for f in ("optimizer.pt","scheduler.pt","rng_state.pth")): return False
+        with safe_open(q/"adapter_model.safetensors",framework="pt",device="cpu") as weights:
+            if not list(weights.keys()): return False
+        return True
+    except Exception as exc:
+        print(f"Ignoring incomplete checkpoint {q}: {exc}",file=sys.stderr)
+        return False
+valid=[q for q in p.glob("checkpoint-*") if complete(q)]
 print(max(valid,key=lambda q:int(q.name.split("-")[-1])) if valid else "")
 PY
 )
@@ -141,9 +157,9 @@ echo "Final adapter saved in $OUT/adapter"
 # Same validation slice used for Qwen. If available, compare against the
 # identical previously evaluated fresh test sample (no test-based selection).
 python -u evaluate.py --model "$MODEL" --adapter "$OUT/adapter" --data data/validation.jsonl \
-    --limit 128 --batch 1 --no-baseline --out "$HOME_REPO/runs/dory_val128"
+    --limit 128 --batch 1 --no-baseline --out "$RESULTS/dory_val128"
 if [[ -s data/test256_fresh.jsonl ]]; then
     python -u evaluate.py --model "$MODEL" --adapter "$OUT/adapter" --data data/test256_fresh.jsonl \
-        --batch 1 --no-baseline --out "$HOME_REPO/runs/dory_test256_fresh"
+        --batch 1 --no-baseline --out "$RESULTS/dory_test256_fresh"
 fi
-echo "DONE: Dory training and evaluation; artifacts in shared home."
+echo "DONE: Dory training and evaluation; artifacts in scratch at $RESULTS. Back up the adapter and reports externally."
