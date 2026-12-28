@@ -6,7 +6,9 @@
 #$ -pe omp 8
 #$ -j y
 set -euo pipefail
+module load miniconda
 module load academic-ml/fall-2026
+conda activate fall-2026-pyt
 export OMP_NUM_THREADS=8
 hostname
 nvidia-smi
