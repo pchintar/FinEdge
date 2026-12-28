@@ -6,6 +6,27 @@ from pathlib import Path
 import numpy as np
 from common import MODEL, BASELINE, ADAPTER, read_rows, write_rows, write_json, encode, load_model
 
+def stop_token_ids(tok, model):
+    # Chat-turn EOS can differ from the base model's document EOS.
+    default=getattr(model.generation_config,"eos_token_id",None)
+    ids=[] if default is None else ([default] if isinstance(default,int) else list(default))
+    if tok.eos_token_id is not None:
+        ids.append(tok.eos_token_id)
+    turn=tok.get_vocab().get("<|im_end|>")
+    if turn is not None:
+        ids.append(turn)
+    ids=sorted(set(int(i) for i in ids))
+    if not ids:
+        raise RuntimeError("No EOS token found")
+    return ids,default
+
+def split_at_stop(seq, eos_ids):
+    stops=set(eos_ids)
+    for i,token in enumerate(seq):
+        if token in stops:
+            return seq[:i],token
+    return seq,None
+
 def score_model(name,adapter,rows,quant,batch,max_length,max_new,seed):
     import torch
     import torch.nn.functional as F
@@ -19,6 +40,8 @@ def score_model(name,adapter,rows,quant,batch,max_length,max_new,seed):
     if adapter:
         model=PeftModel.from_pretrained(model,adapter)
     model.eval()
+    eos_ids,default_eos=stop_token_ids(tok,model)
+    print(f'{name}: generation EOS {default_eos}; tokenizer EOS {tok.eos_token_id}; explicit stop IDs {eos_ids}',flush=True)
     out=[]
     start=time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
@@ -46,18 +69,21 @@ def score_model(name,adapter,rows,quant,batch,max_length,max_new,seed):
             ids=torch.tensor([[pad]*(length-len(x["prompt_ids"]))+x["prompt_ids"] for x in enc],device="cuda")
             mask=torch.tensor([[0]*(length-len(x["prompt_ids"]))+[1]*len(x["prompt_ids"]) for x in enc],device="cuda")
             generated=model.generate(input_ids=ids,attention_mask=mask,do_sample=False,
-                       max_new_tokens=max_new,pad_token_id=pad,use_cache=True)
-            pred=tok.batch_decode(generated[:,length:],skip_special_tokens=True)
-            for r,answer,loss,n in zip(rs,pred,nll,nt):
+                       max_new_tokens=max_new,pad_token_id=pad,eos_token_id=eos_ids,use_cache=True)
+            continuations=[split_at_stop(row,eos_ids) for row in generated[:,length:].tolist()]
+            pred=tok.batch_decode([seq for seq,_ in continuations],skip_special_tokens=True)
+            for r,answer,loss,n,(seq,stop) in zip(rs,pred,nll,nt,continuations):
                 out.append(dict(id=r["id"],prediction=answer.strip(),reference=r["answer"],
-                                nll=loss,tokens=n,reference_bytes=len(r["answer"].encode("utf-8"))))
+                                nll=loss,tokens=n,reference_bytes=len(r["answer"].encode("utf-8")),
+                                generated_tokens=len(seq),stop_token_id=stop,
+                                reached_limit=stop is None and len(seq)>=max_new))
             print(f"{name}: {min(j+batch,len(rows))}/{len(rows)}",flush=True)
     torch.cuda.synchronize()
     runtime=time.perf_counter()-start
     peak=torch.cuda.max_memory_allocated()
     del model,tok
     gc.collect();torch.cuda.empty_cache()
-    return out,runtime,peak
+    return out,runtime,peak,eos_ids,default_eos
 
 def bootstrap(a,b,seed=42):
     a,b=np.asarray(a),np.asarray(b); d=a-b
@@ -90,13 +116,18 @@ def main():
     if not a.no_baseline: specs.append(("published",BASELINE,ADAPTER,not a.baseline_bf16))
     results={}; details={}
     for label,name,adapter,quant in specs:
-        records,sec,peak=score_model(name,adapter,rows,quant,a.batch,a.max_length,a.max_new_tokens,a.seed)
+        records,sec,peak,eos,default_eos=score_model(name,adapter,rows,quant,a.batch,a.max_length,a.max_new_tokens,a.seed)
         results[label]=records
+        write_rows(out/f"{label}_unscored.jsonl",records)
         nll=sum(r["nll"] for r in records); nt=sum(r["tokens"] for r in records)
         nb=sum(r["reference_bytes"] for r in records)
         details[label]=dict(model=name,adapter=adapter,quantized=quant,n=len(records),
                            perplexity=math.exp(min(700,nll/nt)),bits_per_byte=nll/(math.log(2)*nb),
-                           eval_seconds=sec,peak_gpu_bytes=peak)
+                           eval_seconds=sec,peak_gpu_bytes=peak,explicit_eos_ids=eos,default_eos_ids=default_eos,
+                           stopped_at_eos=sum(r["stop_token_id"] is not None for r in records),
+                           reached_max_tokens=sum(r["reached_limit"] for r in records),
+                           mean_generated_tokens=sum(r["generated_tokens"] for r in records)/len(records),
+                           mean_prediction_words=sum(len(r["prediction"].split()) for r in records)/len(records))
     scorer=BERTScorer(lang="en",model_type="roberta-large",rescale_with_baseline=False,device="cuda")
     for label,records in results.items():
         _,_,f=scorer.score([r["prediction"] for r in records],[r["reference"] for r in records],batch_size=16)
