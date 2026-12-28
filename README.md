@@ -25,10 +25,14 @@ cd FinEdge
 qrsh -now n -l gpus=1 -l gpu_memory=80G -pe omp 8 -l h_rt=04:00:00
 
 # Assigned compute node, outside Singularity
+cd ~/FinEdge
 hostname
 nvidia-smi
+echo "$CUDA_VISIBLE_DEVICES"
 df -h /scratch
+module load miniconda
 module load academic-ml/fall-2026
+conda activate fall-2026-pyt
 export OMP_NUM_THREADS=8
 bash setup_scc.sh
 set -o pipefail
