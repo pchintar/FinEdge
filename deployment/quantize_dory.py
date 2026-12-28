@@ -311,19 +311,36 @@ def quantize(args):
         raise ValueError("Calibration corpus differs from preparation manifest")
     out = fresh(args.out)
     matrices = {}
+    reuse = Path(args.reuse_calibration).resolve() if args.reuse_calibration else None
+    if reuse:
+        report = reuse / "quantization.json"
+        if report.is_file():
+            prior = json.loads(report.read_text())
+            if (prior["source_sha256"] != sha(bf16) or prior["calibration_sha256"] != sha(calib)
+                    or prior["ctx"] != args.ctx or prior["chunks"] != args.chunks
+                    or prior["loops"] != args.loops):
+                raise ValueError("Prior calibration does not match requested configuration")
+        else:
+            print("Reusing explicitly selected interrupted-run calibration; verify source model and corpus match.", flush=True)
     for k in args.loops:
         target = out / f"imatrix-k{k}.gguf"
-        run([bins/"llama-imatrix", "-m", bf16, "-f", calib, "-o", target,
-             "--override-kv", f"dory2.num_loops=int:{k}", "-ngl", args.gpu_layers,
-             "-c", args.ctx, "-b", args.ctx, "-ub", args.ctx, "-t", args.threads,
-             "--chunks", args.chunks, "--parse-special", "--process-output"],
-            out / f"calibration-k{k}.log")
+        if reuse:
+            shutil.copyfile(reuse / target.name, target)
+            log = reuse / f"calibration-k{k}.log"
+            if log.is_file():
+                shutil.copyfile(log, out / log.name)
+        else:
+            run([bins/"llama-imatrix", "-m", bf16, "-f", calib, "-o", target,
+                 "--override-kv", f"dory2.num_loops=int:{k}", "-ngl", args.gpu_layers,
+                 "-c", args.ctx, "-b", args.ctx, "-ub", args.ctx, "-t", args.threads,
+                 "--chunks", args.chunks, "--parse-special", "--process-output"],
+                out / f"calibration-k{k}.log")
         matrices[k] = imatrix_data(target)
     audit = audit_counts(matrices, ni, nr, names)
     if audit["tokens_per_budget"] < args.chunks * (args.ctx - 1):
         raise ValueError(f"Too few calibration tokens: {audit}")
     combined = out / "imatrix-trajectory.gguf"
-    command = [bins/"llama-imatrix", "-c", args.ctx, "-b", args.ctx,
+    command = [bins/"llama-imatrix", "-m", bf16, "-c", args.ctx, "-b", args.ctx,
                "--in-file", ",".join(str(out/f"imatrix-k{k}.gguf") for k in args.loops),
                "-o", combined]
     run(command, out/"combine.log")
@@ -361,6 +378,7 @@ def quantize(args):
     write_json(out / "quantization.json", dict(runtime=LLAMA_REV, source=str(bf16),
         source_sha256=sha(bf16), calibration_sha256=sha(calib), loops=args.loops,
         ctx=args.ctx, chunks=args.chunks, coverage=audit, protected=protected,
+        reused_calibration=str(reuse) if reuse else None,
         protected_parameters=sum(names[n][1] for n in protected), bytes=sizes,
         method="Diagonal trajectory calibration using native GGUF imatrix, not full GPTQ"))
     print("Quantization and coverage audit PASS:", sizes, flush=True)
@@ -406,6 +424,7 @@ def main():
     q.add_argument("--chunks", type=int, default=16)
     q.add_argument("--threads", type=int, default=8)
     q.add_argument("--gpu-layers", type=int, default=0)
+    q.add_argument("--reuse-calibration", help="Directory of existing matrices from the same model, corpus and token budget; re-audited before quantization")
     q.add_argument("--q5", action="store_true")
     q.set_defaults(func=quantize)
     a = p.parse_args()
