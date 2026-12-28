@@ -3,7 +3,7 @@ import inspect
 import math
 import time
 from pathlib import Path
-from common import MODEL, read_rows, write_json, encode, load_model
+from common import MODEL, DORY_MODEL, read_rows, write_json, encode, load_model
 
 def collate(rows,tok):
     import torch
@@ -20,6 +20,9 @@ def collate(rows,tok):
             [("input_ids",ids),("labels",labels),("attention_mask",masks)]}
 
 def targets(model):
+    if model.config.model_type == "dory2":
+        from dory_backend import dory_targets
+        return dory_targets(model)
     # Exactly these language-model projections, never the vision encoder.
     suffixes={"q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj",
               "in_proj_qkv","in_proj_z","in_proj_a","in_proj_b","in_proj_qkvz","in_proj_ba","out_proj"}
@@ -76,6 +79,9 @@ def main():
     p.add_argument("--answer-only-loss",action="store_true")
     p.add_argument("--liger",action="store_true")
     a=p.parse_args()
+    is_dory = a.model == DORY_MODEL
+    if is_dory and (a.init != "vanilla" or a.quant or a.liger or a.answer_only_loss or a.gradient_checkpointing):
+        raise ValueError("Dory2 requires vanilla BF16 LoRA with its native backend/checkpointing.")
     if a.answer_only_loss and (a.liger or a.quant):
         raise ValueError("Use response-only loss separately from Liger and QLoRA.")
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
@@ -151,6 +157,11 @@ def main():
     init_seconds=time.perf_counter()-before_init
     model.print_trainable_parameters()
     model.train()
+    if is_dory:
+        from dory_backend import preflight, dory_trainer
+        preflight(model,tok,train,a.batch,collate)
+        set_seed(a.seed)
+        Trainer=dory_trainer(Trainer)
     if a.answer_only_loss:
         from speed import response_trainer
         Trainer=response_trainer(Trainer)
@@ -175,6 +186,8 @@ def main():
                 best_checkpoint=trainer.state.best_model_checkpoint,best_validation_loss=trainer.state.best_metric,
                 trainable_params=sum(p.numel() for p in model.parameters() if p.requires_grad),
                 target_modules=target)
+    if is_dory:
+        report["dory_loops"]=model.config.n_recurrent_loops
     write_json(out/"metrics.json",report)
     print(report)
 if __name__=="__main__":
