@@ -46,7 +46,7 @@ def encode(tok, row, max_length=1024, include_eos=True):
         raise ValueError("Tokenizer has no EOS")
     if include_eos:
         eos = tok.eos_token_id
-        if "dory2.0" in str(tok.name_or_path).lower():
+        if "dory2.0" in str(getattr(tok,"name_or_path","")).lower():
             from dory_backend import turn_eos
             eos = turn_eos(tok)
         a += [eos]
