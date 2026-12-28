@@ -14,10 +14,16 @@ SOURCE_NODE="${SOURCE_NODE:-scc-212}"
 SOURCE="/net/$SOURCE_NODE/scratch/$USER/finedge/FinEdge"
 if [[ "$(hostname -s)" == "$SOURCE_NODE" ]]; then SOURCE="$WORK/FinEdge"; fi
 REPO="$WORK/dory-code"
+if [[ "${FINEDGE_DORY_BENCH:-0}" == "1" ]]; then REPO="$WORK/dory-bench-${JOB_ID:-manual}"; fi
 VENV="$WORK/dory-venv"
 OUT="$HOME_REPO/runs/dory_full"
 MODEL="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
 export FINEDGE_DORY_LOOPS=2
+export FINEDGE_DORY_CHECKPOINT_GROUP="${FINEDGE_DORY_CHECKPOINT_GROUP:-4}"
+export FINEDGE_DORY_ANSWER_ONLY="${FINEDGE_DORY_ANSWER_ONLY:-0}"
+MICRO="${FINEDGE_DORY_BATCH:-2}"
+case "$MICRO" in 2|4|8|16) ;; *) echo "Unsupported Dory microbatch $MICRO"; exit 1;; esac
+ACCUM=$((16/MICRO))
 export HF_HOME="$WORK/hf_cache"
 export HF_HUB_CACHE="$HF_HOME/hub"
 export HF_DATASETS_CACHE="$HF_HOME/datasets"
@@ -105,6 +111,10 @@ for f,n in (("train",169959),("validation",1006)):
     assert count==m[f]==n,(f,count,m[f],n)
 print("Cleaned training and validation splits verified.")
 PY
+if [[ "${FINEDGE_DORY_BENCH:-0}" == "1" ]]; then
+    python -u bench_dory.py --out "$HOME_REPO/runs/dory_speed_${JOB_ID:-manual}.json"
+    exit 0
+fi
 if [[ -s "$OUT/metrics.json" && -s "$OUT/adapter/adapter_model.safetensors" ]]; then
     echo "Full Dory run already completed."
 else
@@ -124,7 +134,7 @@ PY
         mv "$OUT" "$OUT.incomplete-$(date +%Y%m%d-%H%M%S)"
     fi
     python -u train.py --model "$MODEL" --data data/train.jsonl --validation data/validation.jsonl \
-        --out "$OUT" --init vanilla --rank 16 --batch 2 --grad-accum 8 --max-length 2048 \
+        --out "$OUT" --init vanilla --rank 16 --batch "$MICRO" --grad-accum "$ACCUM" --max-length 2048 \
         --epochs 1 --lr 1e-4 --save-steps 250 --eval-steps 250 "${START[@]}"
 fi
 echo "Final adapter saved in $OUT/adapter"
