@@ -102,7 +102,9 @@ assert torch.cuda.device_count()==1, "Expected exactly one scheduler-assigned GP
 print("Environment:", torch.__version__, transformers.__version__, peft.__version__)
 PY
 python -m pip freeze > "$RESULTS/dory_environment_${JOB_ID:-manual}.txt"
-python -u -c 'from dory_backend import probe_gdp; probe_gdp()'
+if [[ "${FINEDGE_DORY_COMPARE_LOOPS:-0}" != "1" ]]; then
+    python -u -c 'from dory_backend import probe_gdp; probe_gdp()'
+fi
 if [[ ! -s data/train.jsonl || ! -s data/validation.jsonl || ! -s data/manifest.json ]]; then
     python -u prepare.py --revision bbd0e0fc02185b3e8cfd6fba6df04129a4fb3e17
 fi
@@ -115,6 +117,33 @@ for f,n in (("train",169959),("validation",1006)):
     assert count==m[f]==n,(f,count,m[f],n)
 print("Cleaned training and validation splits verified.")
 PY
+if [[ "${FINEDGE_DORY_COMPARE_LOOPS:-0}" == "1" ]]; then
+    # Evaluation only: leave the trained adapter, checkpoint history and test results untouched.
+    [[ -s "$OUT/adapter/adapter_model.safetensors" ]] || { echo "Trained Dory adapter missing" >&2; exit 1; }
+    [[ -s "$RESULTS/dory_val128/results.json" && -s "$RESULTS/dory_val128/ours.jsonl" ]] || { echo "Existing two-loop validation results missing" >&2; exit 1; }
+    export FINEDGE_DORY_LOOPS=4
+    python -u evaluate.py --model "$MODEL" --adapter "$OUT/adapter" --data data/validation.jsonl \
+        --limit 128 --batch 1 --no-baseline --out "$RESULTS/dory_val128_loops4"
+    python - "$RESULTS" <<'PY'
+import json,sys
+from pathlib import Path
+from common import read_rows,write_json
+from evaluate import bootstrap
+root=Path(sys.argv[1])
+folders=[root/"dory_val128",root/"dory_val128_loops4"]
+old,new=[read_rows(p/"ours.jsonl") for p in folders]
+assert len(old)==len(new)==128
+assert [(r["id"],r["reference"]) for r in old]==[(r["id"],r["reference"]) for r in new], "Validation sample mismatch"
+m2,m4=[json.loads((p/"results.json").read_text())["metrics"]["ours"] for p in folders]
+comparison=dict(n=128,loops2=m2,loops4=m4,paired_bertscore_4_minus_2=bootstrap(
+    [r["bertscore_f1"] for r in new],[r["bertscore_f1"] for r in old]),
+    bits_per_byte_delta=m4["bits_per_byte"]-m2["bits_per_byte"],
+    evaluation_time_ratio=m4["eval_seconds"]/m2["eval_seconds"])
+write_json(root/"dory_loop_comparison.json",comparison)
+print("DORY LOOP COMPARISON:",json.dumps(comparison,indent=2),flush=True)
+PY
+    exit 0
+fi
 if [[ "${FINEDGE_DORY_BENCH:-0}" == "1" ]]; then
     python -u bench_dory.py --out "$RESULTS/dory_speed_${JOB_ID:-manual}.json"
     exit 0
