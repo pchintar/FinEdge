@@ -4,7 +4,7 @@ import math
 import time
 from pathlib import Path
 import numpy as np
-from common import MODEL, BASELINE, ADAPTER, read_rows, write_rows, write_json, encode, load_model
+from common import MODEL, DORY_MODEL, BASELINE, ADAPTER, read_rows, write_rows, write_json, encode, load_model
 
 def stop_token_ids(tok, model):
     # Chat-turn EOS can differ from the base model's document EOS.
@@ -32,6 +32,9 @@ def score_model(name,adapter,rows,quant,batch,max_length,max_new,seed):
     import torch.nn.functional as F
     from transformers import AutoTokenizer, set_seed
     from peft import PeftModel
+    if name == DORY_MODEL:
+        # Native recurrence cache expects unpadded incremental forwards.
+        batch=1
     set_seed(seed)
     tok=AutoTokenizer.from_pretrained(name)
     pad=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
