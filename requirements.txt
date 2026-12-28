@@ -1,0 +1,10 @@
+# Install a CUDA-enabled PyTorch matching the SCC module first.
+transformers>=5.2,<6
+peft>=0.18,<1
+accelerate>=1.10,<2
+datasets>=4,<5
+huggingface-hub>=0.34,<2
+numpy>=1.26,<3
+bert-score==0.3.13
+bitsandbytes>=0.46,<1
+safetensors>=0.5
