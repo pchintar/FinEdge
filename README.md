@@ -111,3 +111,38 @@ Compare end-to-end selection + training time against the same-GPU QLoRA run, not
 - [T-SHIRT](https://arxiv.org/abs/2506.01317), [reference implementation](https://github.com/Dynamite321/T-SHIRT)
 
 No datasets, model weights or credentials are committed. CPU tests: `python -m unittest -v test_cpu.py`. GPU execution and benchmark results are pending.
+
+## Dory 2.0 (4B) full-data experiment
+
+FinEdge is not tied to Qwen. The Dory experiment uses NVIDIA's native NeMo
+AutoModel implementation, BF16 rank-16 LoRA, two recurrent loops (NVIDIA's
+recommended starting point), one epoch on the entire cleaned training split,
+and the existing group-held-out validation set. The 2,048-token length limit
+is reported via retained-row counts; no test examples are used for training or
+checkpoint selection. The job verifies actual CUDA forward/backward and cached
+generation before optimizing; it does not reuse Qwen adapters or EVA hooks.
+
+From an SCC login node:
+
+```bash
+cd ~/FinEdge
+git pull --ff-only
+qsub job_dory_scc.sh
+qstat -u "$USER"
+```
+
+The scheduler owns the job; disconnecting SSH does not stop it. The job
+requests one 80 GB GPU for up to 24 hours, uses a separate node-local virtual
+environment, and restores the latest complete optimizer checkpoint on
+resubmission. Output and checkpoints are in shared home:
+`~/FinEdge/runs/dory_full/` (ensure sufficient home quota). Validation is saved
+to `runs/dory_val128/`, and the exact previously used test sample, if available,
+to `runs/dory_test256_fresh/`. The job logs the NeMo source revision and installed
+versions. If the original cleaned scratch dataset is unavailable, it reconstructs
+the pinned split and verifies the expected counts. Dory requires the native
+backend when loading its adapter for inference.
+
+- [Dory2 BF16 model](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)
+- [NeMo AutoModel Dory2 support](https://docs.nvidia.com/nemo/automodel/model-coverage/large-language-models/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)
+
+No Dory GPU runtime or score is claimed until the SCC experiment completes.
