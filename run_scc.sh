@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-source "${FINADAPT_VENV:-$HOME/.venvs/finedge}/bin/activate"
+source "${FINEDGE_VENV:-$HOME/.venvs/finedge}/bin/activate"
 export HF_HOME="${HF_HOME:-/scratch/$USER/finedge-cache}"
 export TOKENIZERS_PARALLELISM=false
 mkdir -p "$HF_HOME" runs

@@ -5,7 +5,7 @@ if ! python -c 'import torch; assert torch.cuda.is_available()' 2>/dev/null; the
   echo "Load the SCC PyTorch module and obtain a GPU before setup." >&2
   exit 1
 fi
-VENV="${FINADAPT_VENV:-$HOME/.venvs/finedge}"
+VENV="${FINEDGE_VENV:-$HOME/.venvs/finedge}"
 python -m venv --system-site-packages "$VENV"
 source "$VENV/bin/activate"
 python -m pip install -r requirements.txt

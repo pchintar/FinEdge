@@ -16,29 +16,43 @@ The 9B model is **not smaller than 7B**. The hypothesis is that better initializ
 Use a single BF16-capable GPU; an 80GB A100 is recommended for the first run. GPU memory and runtime depend on sequence length, kernels and software. The scripts use ordinary Transformers/PEFT and SDPA, not custom fused training kernels.
 
 ```bash
+# Mac terminal
+ssh pchintar@scc1.bu.edu
+
+# SCC login node (keep code and results in persistent home/project storage)
 git clone https://github.com/pchintar/FinEdge.git
 cd FinEdge
-qrsh -l gpus=1 -l gpu_c=8.0 -l h_rt=4:00:00 -pe omp 4
-module load academic-ml/fall-2026
+qrsh -now n -l gpus=1 -l gpu_memory=80G -pe omp 8 -l h_rt=04:00:00
+
+# Assigned compute node, outside Singularity
+hostname
 nvidia-smi
+df -h /scratch
+module load academic-ml/fall-2026
+export OMP_NUM_THREADS=8
 bash setup_scc.sh
-bash run_scc.sh pilot
+set -o pipefail
+bash run_scc.sh pilot 2>&1 | tee -a pilot.log
 ```
 
 The pilot downloads the data and model, scores 2,048 examples with GPT-2, selects 512, calibrates EVA on 128, runs 20 optimizer steps and evaluates 100 held-out validation questions. It checks compatibility and produces timing/VRAM measurements; it is **not** a final result.
 
-After the pilot succeeds, launch the complete run with a suitable time limit/GPU allocation, e.g.:
+After the pilot succeeds, leave the interactive compute node with `exit`, return to the repository on the SCC login node, and submit the complete run with a suitable time limit/GPU allocation:
 
 ```bash
+cd ~/FinEdge
 qsub -N finedge_full job_scc.sh full
+qstat -u "$USER"
 ```
+
+The scheduler can assign a different compute node for the full run. The default Hugging Face cache under /scratch/$USER is node-local and temporary; reuse a cache when available, or set HF_HOME to your approved persistent project storage before both jobs (for batch submission, pass it with qsub -v HF_HOME). Keep checkpoints and metrics on persistent storage and verify free space before downloading. Do not copy the SURROUND environments or enter Singularity for FinEdge.
 
 The default job limit is 12 hours, not a guaranteed completion estimate. Inspect the pilot timing and SCC queue policies first. For longer jobs, override the permitted walltime. Selection and checkpoints are retained separately. If allocation memory is insufficient, use the explicit training commands below with `--batch 1 --grad-accum 16`. Avoid 4-bit Qwen3.5 for this experiment. Optional architecture-specific linear-attention kernels may accelerate training if supported by the SCC CUDA/PyTorch stack; they are not required by the setup script.
 
 ## Individual stages
 
 ```bash
-source "${FINADAPT_VENV:-$HOME/.venvs/finedge}/bin/activate"
+source "${FINEDGE_VENV:-$HOME/.venvs/finedge}/bin/activate"
 export HF_HOME=/scratch/$USER/finedge-cache
 python -u prepare.py
 python -u select_data.py --budget 50000
