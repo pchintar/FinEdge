@@ -1,4 +1,4 @@
-# FinEdge CPU deployment: recurrence-aware GGUF
+# FinEdge: recurrence-aware GGUF quantization and inference
 
 This pipeline applies the *trajectory calibration* principle from Li,
 [Quantizing Looped Transformers](https://arxiv.org/abs/2609.30820), to
@@ -9,8 +9,8 @@ pipeline audits observation counts and raw accumulated statistics before
 quantizing. It also tests a targeted higher-precision recurrence-control
 variant rather than assuming ordinary INT4 preserves financial performance.
 
-No training or modification of the original adapter is required. There are
-no measured accuracy or speed claims yet.
+No additional training or modification of the original adapter is required.
+See the [project README](../README.md) for measured GPU and CPU results.
 
 ## SCC: export and calibrate
 
@@ -31,7 +31,7 @@ WORK=/scratch/$USER/finedge
 SOURCE_NODE=scc-212
 SOURCE=/net/$SOURCE_NODE/scratch/$USER/finedge
 [[ "$(hostname -s)" == "$SOURCE_NODE" ]] && SOURCE="$WORK"
-source "$WORK/dory-venv/bin/activate"  # use the previously working Dory venv
+source "$SOURCE/dory-venv/bin/activate"  # verified existing Dory venv
 export HF_HOME="$WORK/hf_cache"
 export HF_HUB_CACHE="$HF_HOME/hub"
 export TOKENIZERS_PARALLELISM=false
@@ -58,10 +58,9 @@ C/C++ compiler; the CUDA option additionally requires a CUDA toolkit and a
 scheduler-allocated GPU. Set `BUILD_JOBS` to your allocated CPU count.
 
 ```bash
-bash deployment/build_llama.sh "$LLAMA" cpu
-# OPTIONAL: for faster calibration on an allocated GPU, build with CUDA instead:
-# module load cuda/13.2
-# bash deployment/build_llama.sh "$LLAMA" cuda
+module load cuda/13.2
+BUILD_JOBS=8 bash deployment/build_llama.sh "$LLAMA" cuda
+# For a CPU-only build instead: bash deployment/build_llama.sh "$LLAMA" cpu
 ```
 
 The converter also needs the Python dependencies declared by the pinned
@@ -89,9 +88,11 @@ python -u deployment/quantize_dory.py prepare \
 python -u deployment/quantize_dory.py quantize \
   --llama "$LLAMA" --model "$OUT/FinEdge-BF16.gguf" \
   --calibration "$OUT/calibration/calibration.txt" \
-  --out "$OUT/quants" --chunks 16 --ctx 512 --threads 8 --q5
-# OPTIONAL on CUDA build: add --gpu-layers 99 to the quantize command.
+  --out "$OUT/quants" --chunks 16 --ctx 512 --threads 8 --gpu-layers 999 --q5
+# Use --gpu-layers 0 for CPU-only calibration.
 ```
+
+The original SCC calibration required a null-input guard in the pinned runtime's `tools/imatrix/imatrix.cpp` callback: before dereferencing `t->src[0]` or `t->src[1]`, return false if either is null. Rebuild `llama-imatrix` after this change if the original revision segfaults at calibration startup. This does not modify model weights or inference kernels.
 
 **Candidates:** ordinary Q4_K_M, one-loop calibrated Q4_K_M, joint
 1/2/3/4-loop calibrated Q4_K_M, and joint-calibrated Q4_K_M with the loop
@@ -112,31 +113,27 @@ One-loop calibration is a deployment-budget baseline, not the paper's
 exact first-invocation GPTQ ablation (Dory conditions on budget as well as
 loop progress).
 
-## Paired evaluation (CPU inference, GPU scoring optional)
+## Paired evaluation (GPU primary; CPU optional)
 
 Run a small validation pilot first, then the identical 128 rows used in
 the original FinEdge validation. Keep the loop count, context and decoding
 parameters identical across candidates. This server benchmark explicitly
-passes token IDs from the original non-thinking chat template, disables
-prompt caching and uses greedy decoding. No GPU layers are offloaded.
-BERTScore can use an allocated GPU for *scoring only*.
+passes token IDs from the original non-thinking chat template and uses greedy decoding.
+Use the CUDA build, offload all supported layers and score on GPU. Set
+`LLAMA_ARG_CACHE_RAM=0` to disable the server's cross-request prompt cache.
 
 ```bash
-python -u deployment/bench_gguf.py --llama "$LLAMA" \
+LLAMA_ARG_CACHE_RAM=0 python -u deployment/bench_gguf.py --llama "$LLAMA" \
   --data "$OUT/calibration/validation.jsonl" --out "$OUT/val32" \
   --models bf16="$OUT/FinEdge-BF16.gguf" \
     plain="$OUT/quants/q4-plain.gguf" single="$OUT/quants/q4-single.gguf" \
     trajectory="$OUT/quants/q4-trajectory.gguf" \
     protected="$OUT/quants/q4-protected.gguf" q5="$OUT/quants/q5-protected.gguf" \
-  --loops 2 --limit 32 --threads 8 --bertscore --score-device cpu
+  --loops 2 --limit 32 --threads 8 --gpu-layers 999 --bertscore --score-device cuda
 ```
 
 For final validation, use `--limit 0 --out "$OUT/val128"` and narrow to
-the BF16 reference and promising candidates. Inspect paired BERTScore
-confidence intervals, numeric overlap, truncated/empty answers, latency,
-CPU RSS and model bytes. Choose the fastest candidate with acceptable
-validation quality (e.g. predeclare a 0.005 BERTScore non-inferiority
-margin plus no material numeric degradation); don't tune on test.
+the BF16 reference and promising candidates. Inspect paired BERTScore confidence intervals, numeric overlap, truncated/empty answers, latency, host RSS and model bytes (GPU VRAM is not measured by the benchmark). Q4-Protected was selected on validation; do not tune on test.
 
 Run a native HF-vs-BF16-GGUF parity check on the identical validation IDs
 before attributing changes to quantization: compare the original
@@ -156,10 +153,9 @@ python deployment/quantize_dory.py heldout --tokenizer "$OUT/merged" \
 ```
 
 BERTScore and numeric token overlap are quality proxies, not proof of
-financial factual correctness; assess real report extraction/verification
-on a separate labeled application set before release.
+financial factual correctness. Compare published reference predictions by ID on the exact same test subset, with identical BERTScore settings and generation limits.
 
-## Local CPU deployment
+## Optional CPU inference
 
 Copy only the selected GGUF plus relevant reports off SCC before scratch
 expires. On your Intel Mac, install CMake and Xcode command-line tools,
@@ -170,15 +166,14 @@ reuse SCC-built Linux binaries on macOS.
 bash deployment/build_llama.sh "$HOME/llama-dory2" cpu
 "$HOME/llama-dory2/build/bin/llama-server" -m /path/to/selected.gguf \
   -ngl 0 -t 8 -c 4096 -np 1 --host 127.0.0.1 --port 8080 \
-  --override-kv dory2.num_loops=int:2
+  --cache-ram 0 --no-repack --override-kv dory2.num_loops=int:2
 ```
 
 This serves an OpenAI-compatible local API. Choose the loop count and
 thread count based on measured quality and hardware latency; one loop is
 a separate trade-off, not a free speedup. Model file size excludes KV
 cache, GDP state and runtime allocations. A local server needs no paid
-API or GPU. A publicly reachable continuously running service still
-requires a host.
+API or GPU.
 
 ## Lightweight unit tests
 
