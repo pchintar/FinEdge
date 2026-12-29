@@ -65,4 +65,4 @@ The original Qwen experiment utilities are retained for reproducibility; no addi
 - [FinLang Investopedia](https://huggingface.co/datasets/FinLang/investopedia-instruction-tuning-dataset)
 - [Published Qwen2.5-7B financial adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora)
 
-The dataset is licensed CC BY-NC 4.0. Model distribution must comply with the base-model and applicable data licenses. No model weights, datasets or credentials are committed here. Release model cards and upload tooling are in [`release/`](release/).
+The dataset is licensed CC BY-NC 4.0. Model distribution must comply with the base-model and applicable data licenses. No model weights, datasets or credentials are committed here. The combined Hugging Face model card and upload tooling are in [`release/`](release/).
