@@ -11,7 +11,21 @@ A financial question-answering model based on NVIDIA Nemotron Labs Dory2.0-4B, f
 
 This adapts the trajectory calibration principle of [Quantizing Looped Transformers](https://arxiv.org/abs/2609.30820) to llama.cpp importance-matrix quantization; it is not full Hessian GPTQ.
 
-## Results to date
+## Results
+
+### GPU — NVIDIA L40S, 256 held-out questions
+
+| Model | BERTScore F1 | Size (GB) | Decode (tok/s) | Prefill (tok/s) | Mean latency |
+|---|---:|---:|---:|---:|---:|
+| Qwen2.5-7B financial adapter (NF4) | 0.904841 | — | — | — | — |
+| Dory2-4B Financial BF16 | 0.901973 | 8.24 | 58.30 | 807.67 | 656 ms |
+| Dory2-4B Financial Q4-Mixed | 0.902157 | 2.93 | 115.99 | 1168.19 | 328 ms |
+
+The Q4-Mixed model is 64.5% smaller than the merged BF16 GGUF, decodes 1.99× faster, and has 49.96% lower mean request latency on the L40S. Its paired BERTScore difference versus BF16 is +0.000184 (95% bootstrap CI [−0.001677, +0.002053]); this supports retention within a 0.005 margin, not a statistically significant improvement. Against the 7B financial adapter, the difference is −0.002685 (95% CI [−0.006432, +0.000810]); strict non-inferiority at a 0.005 margin is not established.
+
+All three models used the identical held-out IDs and references, greedy generation with a 300-token limit, and unrescaled RoBERTa-large BERTScore. The GGUF models ran with two loops, a 4096-token context and batch/ubatch 512; the published adapter used the native Transformers NF4 backend. The GPU throughput comparison is between our two GGUF checkpoints only.
+
+Numeric-token precision/recall were 0.2435/0.2386 (BF16) and 0.2688/0.2538 (Q4-Mixed).
 
 ### GPU — NVIDIA A40, 128 validation questions, two loops
 
@@ -24,7 +38,7 @@ This adapts the trajectory calibration principle of [Quantizing Looped Transform
 | **Q4-Protected** | **2.93** | **0.907664** | **88.16** | **0.488** |
 | Q5-Protected | 3.26 | 0.905785 | 82.23 | 0.516 |
 
-The selected model is 64.5% smaller on disk, with 1.93x GPU decoding throughput. These are validation results, not evidence of a statistically significant quality improvement. Numeric-token recall was 0.3740 for BF16 and 0.3577 for Q4-Protected.
+On this validation run, the selected model had 1.93x GPU decoding throughput. These are validation results, not evidence of a statistically significant quality improvement. Numeric-token recall was 0.3740 for BF16 and 0.3577 for Q4-Protected.
 
 ### CPU — Intel Xeon Gold 6326, 8 threads, 32 validation questions
 
@@ -35,9 +49,6 @@ The selected model is 64.5% smaller on disk, with 1.93x GPU decoding throughput.
 
 CPU-only, 4096-token context, prompt cache disabled; Q4 weight repacking disabled to minimize host RAM. RSS is host-process memory, not GPU VRAM.
 
-### Held-out test
-
-The previously evaluated native fine-tuned Dory2-4B and published Qwen2.5-7B financial adapter scored 0.901124 and 0.904841 BERTScore F1, respectively, on the fresh test sample. The final Q4-Protected held-out comparison is pending. Validation scores must not be compared directly against held-out test scores. BERTScore measures semantic similarity, not verified financial factual accuracy.
 
 ## Reproduction
 
@@ -54,4 +65,4 @@ The original Qwen experiment utilities are retained for reproducibility; no addi
 - [FinLang Investopedia](https://huggingface.co/datasets/FinLang/investopedia-instruction-tuning-dataset)
 - [Published Qwen2.5-7B financial adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora)
 
-The dataset is licensed CC BY-NC 4.0. Model distribution must comply with the base-model and applicable data licenses. No model weights, datasets or credentials are committed here.
+The dataset is licensed CC BY-NC 4.0. Model distribution must comply with the base-model and applicable data licenses. No model weights, datasets or credentials are committed here. Release model cards and upload tooling are in [`release/`](release/).
