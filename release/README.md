@@ -19,9 +19,9 @@ tags:
 
 # Dory2.0-4B-Financial-GGUF
 
-This project explores whether a 4B language model can approach a published 7B financial model on questions about valuation, financial statements, bond pricing and risk, while requiring considerably less memory. I fine-tuned NVIDIA's Dory2.0-4B on Investopedia-derived question–answer pairs, then compressed the resulting model.
+I fine-tuned NVIDIA's Dory2.0-4B for financial question answering, covering topics such as company valuation, financial statements, bond pricing and risk. The project compares the fine-tuned model with the published Qwen2.5-7B-Instruct financial LoRA adapter and explores how much of its performance can be retained after compression.
 
-Dory2 was a particularly interesting choice: it reuses weights across reasoning loops, reducing the parameter count relative to an unrolled architecture but also allowing quantization errors to propagate between loops. The compression method takes this recurrence into account.
+Dory2 reuses weights over multiple reasoning loops. Its recurrence motivated a quantization method that considers activations across loops, rather than calibrating the first loop alone.
 
 Both GGUF checkpoints contain the same fine-tuned model:
 
@@ -58,29 +58,29 @@ where $A$ and $B$ are the learned low-rank matrices. The merged model became the
 
 ### Why conventional calibration is not enough
 
-Unlike a conventional transformer with distinct layer weights, Dory2 repeatedly applies a shared block to an evolving hidden state. For a loop budget $K$, this can be represented schematically as
+Dory2 repeatedly applies a shared block to the hidden state. For a loop budget $K$,
 
 $$
 h^{(t+1)} = F_\theta\big(h^{(t)};t,K\big), \qquad t=0,\ldots,K-1.
 $$
 
-Although $\theta$ remains fixed, the activations change at each loop. Quantization therefore affects every invocation, and calibrating only the first loop can miss channels that become important later. Nux Li describes these issues as calibration blindness and feedback exposure in [Quantizing Looped Transformers](https://arxiv.org/abs/2609.30820). This motivated my adaptation of trajectory calibration to Dory2 and GGUF.
+The parameters $\theta$ are shared, but the activations change between loops. Calibrating only the first loop can miss channels that become important later; errors from quantization can also propagate across loops. These are the two issues described in [Quantizing Looped Transformers](https://arxiv.org/abs/2609.30820), which inspired this GGUF adaptation.
 
 ### Calibration across reasoning trajectories
 
-To capture how activations evolve, I collect statistics at every invocation of a shared projection. Let $x_{K,t,n}$ be its input activation for token $n$ at loop $t$ under budget $K$. For channel $j$, the accumulated squared activation is
+To account for later loops, I collect activation statistics at every invocation. Let $x_{K,t,n}$ be the input to a shared projection for token $n$ at loop $t$ under budget $K$. The squared activation sum for channel $j$ is
 
 $$
 S_{K,j}=\sum_{t=0}^{K-1}\sum_{n=1}^{N} x_{K,t,n,j}^{2}.
 $$
 
-Because Dory2 conditions on the total loop budget as well as the loop index, I run $K\in\{1,2,3,4\}$ separately on the same training-only calibration corpus. I then combine the raw sums and counts into a single importance estimate:
+Dory2 conditions on both the loop index and budget, so I calibrate separately at $K\in\{1,2,3,4\}$ using the same training-only corpus. Pooling the raw sums and observation counts gives:
 
 $$
 d_j=\frac{\sum_{K=1}^{4}S_{K,j}}{\sum_{K=1}^{4} KN}.
 $$
 
-Here, $N$ is the number of token observations per loop; the implementation uses actual recorded counts for each tensor. The resulting $d_j$ estimates channel activity across reasoning trajectories. To see how it informs quantization, let $\Delta W=\widehat W-W$ denote the weight error. The mean local projection error is
+Here, $N$ is the number of token observations per loop; actual counts are recorded per tensor. To see why $d_j$ matters, let $\Delta W=\widehat W-W$ be the weight error. The mean local projection error is
 
 $$
 \mathbb E\|\Delta W x\|_2^2
@@ -88,11 +88,11 @@ $$
 \;\approx\;\sum_j d_j\|\Delta W_{:,j}\|_2^2.
 $$
 
-Thus, errors in frequently active channels receive a larger penalty. I pass these diagonal statistics to llama.cpp's importance-matrix quantizer, adapting the paper's calibration principle without computing its full GPTQ Hessian.
+Larger activation second moments give greater weight to errors in the corresponding channels. I use these diagonal statistics with llama.cpp's importance-matrix quantizer instead of the full GPTQ Hessian used in the paper.
 
 ### Mixed-precision weight allocation
 
-Even with trajectory-aware calibration, errors in the matrices controlling recurrence can propagate to later steps. I therefore retained selected loop-conditioning, state-update and Gated DeltaProduct alpha/beta matrices in FP16, using Q4_K_M for the remaining weights.
+Since loop-conditioning, state-update and Gated DeltaProduct alpha/beta matrices directly influence recurrence, I retain selected matrices in FP16 and use Q4_K_M for the remaining weights.
 
 For calibration, I used 16 chunks of 512 tokens per loop budget and verified the observation counts across loops. I compared ordinary quantization, single-budget calibration, trajectory calibration and mixed precision on 128 validation questions:
 
@@ -109,17 +109,17 @@ Based on validation, I selected Q4-Mixed for release. It averages 5.68 bits per 
 
 ## Evaluation
 
-I compared both checkpoints with the published [Qwen2.5-7B financial adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora) on the same 256 held-out questions, using greedy decoding and a 300-token generation limit. Answer similarity to the reference was measured using RoBERTa-large BERTScore F1.
+I loaded the published [financial LoRA adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora) on its original Qwen2.5-7B-Instruct base using NF4, as specified by the author's model card. All three checkpoints were evaluated on the same 256 held-out questions with greedy decoding, a 300-token limit and RoBERTa-large BERTScore F1.
 
 | Model | Checkpoint size (GB) | BERTScore F1 |
 |---|---:|---:|
-| Qwen2.5-7B Financial (published adapter) | 15.23 (BF16 base) | 0.90484 |
+| Qwen2.5-7B-Instruct + Financial LoRA | 15.23 (BF16 base) | 0.90484 |
 | Dory2.0-4B Financial BF16 | 8.24 | 0.90197 |
 | **Dory2.0-4B Financial Q4-Mixed** | **2.93** | **0.90216** |
 
-The Qwen size refers to its original [BF16 weight files](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main), totaling 15,231,299,640 bytes without the adapter. Qwen was evaluated in NF4, so the table compares checkpoint storage, not runtime memory.
+Qwen2.5-7B-Instruct has 7.61 billion parameters. Its [BF16 weights](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main) total 15.23 GB, plus the separate [162 MB LoRA adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora/tree/main). Qwen was loaded in NF4 for evaluation; 15.23 GB is not its inference memory.
 
-Dory2 achieves nearly the same BERTScore before and after quantization, with scores close to the 7B baseline. This measures semantic similarity rather than factual accuracy. Detailed statistical results and benchmark settings are available [here](https://github.com/pchintar/FinEdge/tree/cpu-trajectory-quantization#results).
+Dory2 retains essentially the same BERTScore after quantization and scores close to the 7B baseline. BERTScore measures semantic similarity, not factual accuracy. See the [benchmark details](https://github.com/pchintar/FinEdge/tree/cpu-trajectory-quantization#results).
 
 ### GPU inference
 
@@ -144,26 +144,55 @@ CPU inference was benchmarked on an Intel Xeon Gold 6326 using eight threads.
 
 ## Usage
 
-Build the [Dory-compatible llama.cpp fork](https://github.com/shan18/llama.cpp/tree/c7a2009584dce855eb7dece379010e89f1ceb521) at revision `c7a2009584dce855eb7dece379010e89f1ceb521`, following NVIDIA's [runtime instructions](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF).
+These are merged GGUF checkpoints, not PEFT adapters. They use the [Dory-compatible llama.cpp runtime](https://github.com/shan18/llama.cpp/tree/c7a2009584dce855eb7dece379010e89f1ceb521).
 
-Download either file and launch the server; the following uses the smaller checkpoint.
+**Build the runtime** (CUDA-enabled Linux; requires Git, CMake and the CUDA toolkit):
+
+```bash
+git clone --branch nemotron-academia https://github.com/shan18/llama.cpp.git
+cd llama.cpp
+git checkout c7a2009584dce855eb7dece379010e89f1ceb521
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_CURL=OFF
+cmake --build build --target llama-server --parallel 8
+```
+
+For CPU-only builds, set `-DGGML_CUDA=OFF` instead. See [NVIDIA's runtime instructions](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF) for other hardware.
+
+**Download and run either checkpoint** (install the `huggingface_hub` package for the `hf` command):
 
 ```bash
 MODEL=Dory2.0-4B-Financial-Q4-Mixed-GGUF.gguf
 hf download pchintar0512/Dory2.0-4B-Financial-GGUF "$MODEL" --local-dir .
-./build/bin/llama-server -m "$MODEL" \
-  --alias dory -ngl 999 -t 8 -c 4096 -np 1 \
-  -b 512 -ub 512 --cache-ram 0 --jinja \
-  --host 127.0.0.1 --port 8080 \
+./build/bin/llama-server -m "$MODEL" --alias dory \
+  -ngl 999 -t 8 -c 4096 -np 1 --cache-ram 0 --jinja \
+  --host 127.0.0.1 --port 8080 --no-context-shift \
   --override-kv dory2.num_loops=int:2
 ```
 
-Use `-ngl 0 --no-repack` on a CPU-only build. To reproduce the decoding setup, disable thinking in the chat template and use a temperature of zero.
+For BF16, change `MODEL` to `Dory2.0-4B-Financial-BF16-GGUF.gguf`. For CPU inference, replace `-ngl 999` with `-ngl 0 --no-repack`.
 
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"dory","messages":[{"role":"system","content":"You are a financial expert."},{"role":"user","content":"What is working capital?"}],"temperature":0,"max_tokens":300,"chat_template_kwargs":{"enable_thinking":false}}'
+**Ask a question** from another terminal using the OpenAI-compatible local API (`pip install openai`):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="EMPTY")
+
+def ask(question):
+    response = client.chat.completions.create(
+        model="dory",
+        messages=[
+            {"role": "system", "content": "You are a financial expert."},
+            {"role": "user", "content": question},
+        ],
+        temperature=0,
+        max_tokens=300,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    return response.choices[0].message.content
+
+print(ask("What is working capital?"))
 ```
 
 ## Licensing
