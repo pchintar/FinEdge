@@ -63,7 +63,8 @@ def main():
             if "src_repo_id" not in signature(CommitOperationCopy).parameters:
                 raise RuntimeError("This huggingface_hub version lacks server-side cross-repo copy. Rerun with --model-dir pointing to the original GGUF directory.")
             ops.append(CommitOperationCopy(src_path_in_repo=filename,
-                        path_in_repo=filename, src_repo_id=src, src_revision=source_info.sha))
+                        path_in_repo=filename, src_repo_id=src, src_repo_type="model",
+                        src_revision=source_info.sha))
     api.create_commit(repo_id=dest, repo_type="model", operations=ops,
                       commit_message="Update model card" if a.cards_only else "Consolidate BF16 and Q4-Mixed checkpoints")
     verified = api.model_info(dest, files_metadata=True)
