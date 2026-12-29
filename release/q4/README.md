@@ -2,7 +2,7 @@
 language:
 - en
 license: other
-license_name: OpenMDW-1.1 base model; non-commercial research release
+license_name: openmdw-1.1-noncommercial-research
 license_link: LICENSE.md
 base_model: pchintar0512/Dory2.0-4B-Financial-BF16-GGUF
 base_model_relation: quantized
