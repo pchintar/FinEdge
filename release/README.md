@@ -19,9 +19,9 @@ tags:
 
 # Dory2.0-4B-Financial-GGUF
 
-Dory2.0-4B-Financial-GGUF is a fine-tuned version of NVIDIA’s Dory2.0-4B designed for financial question answering and explanation. Trained on Investopedia-derived questions covering valuation, financial statements, fixed income and risk, the model achieves a BERTScore close to that of the published Qwen2.5-7B-Instruct financial adapter.
+I fine-tuned NVIDIA's Dory2.0-4B for financial question answering, covering topics such as company valuation, financial statements, bond pricing and risk. The project compares the fine-tuned model with the published Qwen2.5-7B-Instruct financial LoRA adapter and explores how much of its performance can be retained after compression.
 
-To compress the model, a recurrence-aware quantization approach accounts for the changing activation distributions across Dory2’s reasoning loops. The resulting checkpoint retains essentially the same BERTScore as its BF16 counterpart while nearly doubling GPU decoding throughput.
+Dory2 reuses weights over multiple reasoning loops. Its recurrence motivated a quantization method that considers activations across loops, rather than calibrating the first loop alone.
 
 Both GGUF checkpoints contain the same fine-tuned model:
 
@@ -32,9 +32,9 @@ Both GGUF checkpoints contain the same fine-tuned model:
 
 ## Dataset and fine-tuning
 
-The [FinLang Investopedia dataset](https://huggingface.co/datasets/FinLang/investopedia-instruction-tuning-dataset) contains question–answer pairs derived from financial articles. Training used these pairs directly, without providing the source passages as context, to adapt the model's explanations and financial vocabulary.
+The [FinLang Investopedia dataset](https://huggingface.co/datasets/FinLang/investopedia-instruction-tuning-dataset) contains question–answer pairs derived from financial articles. I trained directly on these pairs, without providing the source passages as context, to adapt the model's explanations and financial vocabulary.
 
-After deduplication, exclusion of overlapping test questions and an article-group validation split, 169,959 training examples remained before length filtering. Fine-tuning used NVIDIA NeMo AutoModel on the Boston University Shared Computing Cluster, with supervised LoRA loss applied only to answer tokens.
+After deduplication, exclusion of overlapping test questions and an article-group validation split, 169,959 training examples remained before length filtering. I fine-tuned the model using NVIDIA NeMo AutoModel on the Boston University Shared Computing Cluster, applying the supervised LoRA loss only to answer tokens.
 
 | Training setting | Value |
 |---|---|
@@ -46,7 +46,7 @@ After deduplication, exclusion of overlapping test questions and an article-grou
 | Recurrence loops | 2 |
 | Maximum sequence length | 2048 |
 
-Before GGUF conversion, each learned LoRA update was merged into its original BF16 weight matrix \\(W_0\\):
+Before GGUF conversion, I merged each learned LoRA update into its original BF16 weight matrix \\(W_0\\):
 
 $$
 W = W_0 + \frac{\alpha}{r}BA,
@@ -68,13 +68,13 @@ The parameters \\(\theta\\) are shared, but the activations change between loops
 
 ### Calibration across reasoning trajectories
 
-To account for later loops, activation statistics are collected at every invocation. Let \\(x_{K,t,n}\\) be the input to a shared projection for token \\(n\\) at loop \\(t\\) under budget \\(K\\). The squared activation sum for channel \\(j\\) is
+To account for later loops, I collect activation statistics at every invocation. Let \\(x_{K,t,n}\\) be the input to a shared projection for token \\(n\\) at loop \\(t\\) under budget \\(K\\). The squared activation sum for channel \\(j\\) is
 
 $$
 S_{K,j}=\sum_{t=0}^{K-1}\sum_{n=1}^{N} x_{K,t,n,j}^{2}.
 $$
 
-Dory2 conditions on both the loop index and budget, so calibration is performed separately at \\(K\in\{1,2,3,4\}\\) using the same training-only corpus. Pooling the raw sums and observation counts gives:
+Dory2 conditions on both the loop index and budget, so I calibrate separately at \\(K\in\{1,2,3,4\}\\) using the same training-only corpus. Pooling the raw sums and observation counts gives:
 
 $$
 d_j=\frac{\sum_{K=1}^{4}S_{K,j}}{\sum_{K=1}^{4} KN}.
@@ -88,11 +88,11 @@ $$
 \;\approx\;\sum_j d_j\|\Delta W_{:,j}\|_2^2.
 $$
 
-Larger activation second moments give greater weight to errors in the corresponding channels. These diagonal statistics are used with llama.cpp's importance-matrix quantizer instead of the full GPTQ Hessian used in the paper.
+Larger activation second moments give greater weight to errors in the corresponding channels. I use these diagonal statistics with llama.cpp's importance-matrix quantizer instead of the full GPTQ Hessian used in the paper.
 
 ## Evaluation
 
-The published [financial LoRA adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora) was loaded on its original Qwen2.5-7B-Instruct base using NF4, as specified by the author's model card. All three checkpoints were evaluated on the same 256 held-out questions with greedy decoding, a 300-token limit and RoBERTa-large BERTScore F1.
+I loaded the published [financial LoRA adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora) on its original Qwen2.5-7B-Instruct base using NF4, as specified by the author's model card. All three checkpoints were evaluated on the same 256 held-out questions with greedy decoding, a 300-token limit and RoBERTa-large BERTScore F1.
 
 | Model | Checkpoint size (GB) | BERTScore F1 |
 |---|---:|---:|
