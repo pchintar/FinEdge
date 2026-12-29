@@ -46,41 +46,41 @@ After deduplication, exclusion of overlapping test questions and an article-grou
 | Recurrence loops | 2 |
 | Maximum sequence length | 2048 |
 
-Before GGUF conversion, I merged each learned LoRA update into its original BF16 weight matrix $W_0$:
+Before GGUF conversion, I merged each learned LoRA update into its original BF16 weight matrix \\(W_0\\):
 
 $$
 W = W_0 + \frac{\alpha}{r}BA,
 $$
 
-where $A$ and $B$ are the learned low-rank matrices. The merged model became the starting point for quantization.
+where \\(A\\) and \\(B\\) are the learned low-rank matrices. The merged model became the starting point for quantization.
 
 ## Quantizing a looped language model
 
 ### Why conventional calibration is not enough
 
-Dory2 repeatedly applies a shared block to the hidden state. For a loop budget $K$,
+Dory2 repeatedly applies a shared block to the hidden state. For a loop budget \\(K\\),
 
 $$
 h^{(t+1)} = F_\theta\big(h^{(t)};t,K\big), \qquad t=0,\ldots,K-1.
 $$
 
-The parameters $\theta$ are shared, but the activations change between loops. Calibrating only the first loop can miss channels that become important later; errors from quantization can also propagate across loops. These are the two issues described in [Quantizing Looped Transformers](https://arxiv.org/abs/2609.30820), which inspired this GGUF adaptation.
+The parameters \\(\theta\\) are shared, but the activations change between loops. Calibrating only the first loop can miss channels that become important later; errors from quantization can also propagate across loops. These are the two issues described in [Quantizing Looped Transformers](https://arxiv.org/abs/2609.30820), which inspired this GGUF adaptation.
 
 ### Calibration across reasoning trajectories
 
-To account for later loops, I collect activation statistics at every invocation. Let $x_{K,t,n}$ be the input to a shared projection for token $n$ at loop $t$ under budget $K$. The squared activation sum for channel $j$ is
+To account for later loops, I collect activation statistics at every invocation. Let \\(x_{K,t,n}\\) be the input to a shared projection for token \\(n\\) at loop \\(t\\) under budget \\(K\\). The squared activation sum for channel \\(j\\) is
 
 $$
 S_{K,j}=\sum_{t=0}^{K-1}\sum_{n=1}^{N} x_{K,t,n,j}^{2}.
 $$
 
-Dory2 conditions on both the loop index and budget, so I calibrate separately at $K\in\{1,2,3,4\}$ using the same training-only corpus. Pooling the raw sums and observation counts gives:
+Dory2 conditions on both the loop index and budget, so I calibrate separately at \\(K\in\{1,2,3,4\}\\) using the same training-only corpus. Pooling the raw sums and observation counts gives:
 
 $$
 d_j=\frac{\sum_{K=1}^{4}S_{K,j}}{\sum_{K=1}^{4} KN}.
 $$
 
-Here, $N$ is the number of token observations per loop; actual counts are recorded per tensor. To see why $d_j$ matters, let $\Delta W=\widehat W-W$ be the weight error. The mean local projection error is
+Here, \\(N\\) is the number of token observations per loop; actual counts are recorded per tensor. To see why \\(d_j\\) matters, let \\(\Delta W=\widehat W-W\\) be the weight error. The mean local projection error is
 
 $$
 \mathbb E\|\Delta W x\|_2^2
@@ -89,23 +89,6 @@ $$
 $$
 
 Larger activation second moments give greater weight to errors in the corresponding channels. I use these diagonal statistics with llama.cpp's importance-matrix quantizer instead of the full GPTQ Hessian used in the paper.
-
-### Mixed-precision weight allocation
-
-Since loop-conditioning, state-update and Gated DeltaProduct alpha/beta matrices directly influence recurrence, I retain selected matrices in FP16 and use Q4_K_M for the remaining weights.
-
-For calibration, I used 16 chunks of 512 tokens per loop budget and verified the observation counts across loops. I compared ordinary quantization, single-budget calibration, trajectory calibration and mixed precision on 128 validation questions:
-
-| Quantization configuration | Size (GB) | Validation BERTScore F1 |
-|---|---:|---:|
-| BF16 | 8.24 | 0.90561 |
-| Q4_K_M, no importance matrix | 2.65 | 0.90592 |
-| Q4_K_M, single-budget calibration | 2.65 | 0.90666 |
-| Q4_K_M, trajectory calibration | 2.65 | 0.90739 |
-| **Q4-Mixed, trajectory calibration + protected tensors** | **2.93** | **0.90766** |
-| Q5-Mixed, trajectory calibration + protected tensors | 3.26 | 0.90578 |
-
-Based on validation, I selected Q4-Mixed for release. It averages 5.68 bits per weight, including higher-precision tensors and quantization metadata, and requires no post-quantization fine-tuning.
 
 ## Evaluation
 
