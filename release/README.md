@@ -19,11 +19,11 @@ tags:
 
 # Dory2.0-4B-Financial-GGUF
 
-Understanding finance requires familiarity with concepts such as company valuation, financial statements, bond pricing, interest rates and risk. This project adapts NVIDIA's Dory2.0-4B to answer questions about these concepts using instruction–response pairs derived from Investopedia articles. The objective was to see how closely a smaller, domain-adapted model could approach a published 7B financial model, and whether it could retain that performance after quantization.
+This project explores whether a 4B language model can approach a published 7B financial model on questions about valuation, financial statements, bond pricing and risk, while requiring considerably less memory. I fine-tuned NVIDIA's Dory2.0-4B on Investopedia-derived question–answer pairs, then compressed the resulting model.
 
-Dory2 was particularly interesting for this experiment because its architecture allows a single set of weights to be reused over multiple reasoning loops. This saves parameters, but also introduces a different challenge when quantizing the model: errors in a shared projection can propagate through subsequent loops.
+Dory2 was a particularly interesting choice: it reuses weights across reasoning loops, reducing the parameter count relative to an unrolled architecture but also allowing quantization errors to propagate between loops. The compression method takes this recurrence into account.
 
-Two versions of the same fine-tuned checkpoint are available, both in GGUF format.
+Both GGUF checkpoints contain the same fine-tuned model:
 
 | File | Precision | Size |
 |---|---|---:|
@@ -32,11 +32,9 @@ Two versions of the same fine-tuned checkpoint are available, both in GGUF forma
 
 ## Dataset and fine-tuning
 
-I used the [FinLang Investopedia instruction-tuning dataset](https://huggingface.co/datasets/FinLang/investopedia-instruction-tuning-dataset), which contains questions and answers generated from financial articles, alongside the corresponding source passages. Rather than using the passages as retrieval context, I trained the model directly on the question–answer pairs so that it would learn the terminology and explanations used in the domain.
+The [FinLang Investopedia dataset](https://huggingface.co/datasets/FinLang/investopedia-instruction-tuning-dataset) contains question–answer pairs derived from financial articles. I trained directly on these pairs, without providing the source passages as context, to adapt the model's explanations and financial vocabulary.
 
-After removing duplicates and training questions that overlapped with the test split, I separated validation examples by article group. The resulting training split contained 169,959 examples before sequence-length filtering. The official test set was kept separate from fine-tuning and calibration.
-
-Fine-tuning was performed with NVIDIA NeMo AutoModel on the Boston University Shared Computing Cluster. I used answer-only supervised LoRA, meaning the training loss was computed over the response tokens rather than the instruction.
+After deduplication, exclusion of overlapping test questions and an article-group validation split, 169,959 training examples remained before length filtering. I fine-tuned the model using NVIDIA NeMo AutoModel on the Boston University Shared Computing Cluster, applying the supervised LoRA loss only to answer tokens.
 
 | Training setting | Value |
 |---|---|
@@ -48,45 +46,41 @@ Fine-tuning was performed with NVIDIA NeMo AutoModel on the Boston University Sh
 | Recurrence loops | 2 |
 | Maximum sequence length | 2048 |
 
-The learned LoRA update was merged into the original BF16 weights before GGUF conversion. For an adapted projection with base weight matrix $W_0$, the merged weight is
+Before GGUF conversion, I merged each learned LoRA update into its original BF16 weight matrix $W_0$:
 
 $$
 W = W_0 + \frac{\alpha}{r}BA,
 $$
 
-where $A$ and $B$ are the learned low-rank matrices. Both released checkpoints therefore contain the fine-tuned weights; neither requires loading a separate adapter.
+where $A$ and $B$ are the learned low-rank matrices. The merged model became the starting point for quantization.
 
 ## Quantizing a looped language model
 
 ### Why conventional calibration is not enough
 
-In a conventional transformer, each layer has its own weights. In Dory2, a recurrent block is applied repeatedly to the evolving hidden state. Schematically, for a chosen loop budget $K$,
+Unlike a conventional transformer with distinct layer weights, Dory2 repeatedly applies a shared block to an evolving hidden state. For a loop budget $K$, this can be represented schematically as
 
 $$
 h^{(t+1)} = F_\theta\big(h^{(t)};t,K\big), \qquad t=0,\ldots,K-1.
 $$
 
-Here, the parameters $\theta$ are shared, while the hidden state and loop conditioning change. Replacing the original weights with quantized weights affects every invocation of the block, not just the first. A calibration pass that observes only the first loop may therefore assign low importance to input channels that become useful later in the recurrence.
-
-This is closely related to the calibration blindness and feedback exposure described by Nux Li in [Quantizing Looped Transformers](https://arxiv.org/abs/2609.30820). I adapted those ideas to Dory2 and the GGUF quantization workflow.
+Although $\theta$ remains fixed, the activations change at each loop. Quantization therefore affects every invocation, and calibrating only the first loop can miss channels that become important later. Nux Li describes these issues as calibration blindness and feedback exposure in [Quantizing Looped Transformers](https://arxiv.org/abs/2609.30820). This motivated my adaptation of trajectory calibration to Dory2 and GGUF.
 
 ### Calibration across reasoning trajectories
 
-Let $x_{K,t,n}$ denote the input activation of a shared linear projection for token $n$, on loop $t$ of a run with budget $K$. For each input channel $j$, I accumulate the squared activations,
+To capture how activations evolve, I collect statistics at every invocation of a shared projection. Let $x_{K,t,n}$ be its input activation for token $n$ at loop $t$ under budget $K$. For channel $j$, the accumulated squared activation is
 
 $$
 S_{K,j}=\sum_{t=0}^{K-1}\sum_{n=1}^{N} x_{K,t,n,j}^{2}.
 $$
 
-I repeat this for $K\in\{1,2,3,4\}$, using the same training-only calibration corpus and token budget at each setting. Rather than averaging four already-normalized matrices, I combine the raw sums and observation counts:
+Because Dory2 conditions on the total loop budget as well as the loop index, I run $K\in\{1,2,3,4\}$ separately on the same training-only calibration corpus. I then combine the raw sums and counts into a single importance estimate:
 
 $$
 d_j=\frac{\sum_{K=1}^{4}S_{K,j}}{\sum_{K=1}^{4} KN}.
 $$
 
-This expression applies to a shared projection observed once per loop; the implementation uses the actual recorded counts for each tensor. The resulting importance matrix describes input activity across the different reasoning trajectories. Running separate budgets matters because Dory2 conditions its computation on the total number of loops, not just the current loop index.
-
-To understand why these statistics are useful, consider quantizing $W$ to $\widehat W$ and writing $\Delta W=\widehat W-W$. The mean local projection error is
+Here, $N$ is the number of token observations per loop; the implementation uses actual recorded counts for each tensor. The resulting $d_j$ estimates channel activity across reasoning trajectories. To see how it informs quantization, let $\Delta W=\widehat W-W$ denote the weight error. The mean local projection error is
 
 $$
 \mathbb E\|\Delta W x\|_2^2
@@ -94,13 +88,13 @@ $$
 \;\approx\;\sum_j d_j\|\Delta W_{:,j}\|_2^2.
 $$
 
-The diagonal approximation gives higher importance to channels that repeatedly carry larger activations. I pass these statistics to llama.cpp's native importance-matrix quantizer. This is not the full Hessian GPTQ algorithm used in Li's paper; it is a lightweight adaptation using GGUF's existing quantization machinery.
+Thus, errors in frequently active channels receive a larger penalty. I pass these diagonal statistics to llama.cpp's importance-matrix quantizer, adapting the paper's calibration principle without computing its full GPTQ Hessian.
 
 ### Mixed-precision weight allocation
 
-Calibration alone does not address every source of recurrent error. In Dory2, small matrices such as loop-conditioning projections, the state-update projection, and the Gated DeltaProduct alpha/beta projections influence how information is carried from one step to the next. I kept the selected two-dimensional tensors of these types in FP16 while quantizing the remaining weights with Q4_K_M.
+Even with trajectory-aware calibration, errors in the matrices controlling recurrence can propagate to later steps. I therefore retained selected loop-conditioning, state-update and Gated DeltaProduct alpha/beta matrices in FP16, using Q4_K_M for the remaining weights.
 
-The calibrated Q4 variants were tested alongside ordinary quantization on 128 validation questions. The calibration run used 16 chunks at a context size of 512 for each loop budget; observation-count checks verified that shared projections were sampled across all intended loops. The protected mixed-precision candidate was selected using validation results, before the held-out comparison.
+For calibration, I used 16 chunks of 512 tokens per loop budget and verified the observation counts across loops. I compared ordinary quantization, single-budget calibration, trajectory calibration and mixed precision on 128 validation questions:
 
 | Quantization configuration | Size (GB) | Validation BERTScore F1 |
 |---|---:|---:|
@@ -111,11 +105,11 @@ The calibrated Q4 variants were tested alongside ordinary quantization on 128 va
 | **Q4-Mixed, trajectory calibration + protected tensors** | **2.93** | **0.90766** |
 | Q5-Mixed, trajectory calibration + protected tensors | 3.26 | 0.90578 |
 
-The released Q4-Mixed checkpoint averages 5.68 bits per weight, including the higher-precision tensors and quantization metadata. No additional fine-tuning was performed after compression.
+Based on validation, I selected Q4-Mixed for release. It averages 5.68 bits per weight, including higher-precision tensors and quantization metadata, and requires no post-quantization fine-tuning.
 
 ## Evaluation
 
-I evaluated the two checkpoints and the published [Qwen2.5-7B financial adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora) on the same 256 held-out Investopedia questions, using greedy decoding with a maximum of 300 new tokens. Responses were compared against their references using RoBERTa-large BERTScore F1.
+I compared both checkpoints with the published [Qwen2.5-7B financial adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora) on the same 256 held-out questions, using greedy decoding and a 300-token generation limit. Answer similarity to the reference was measured using RoBERTa-large BERTScore F1.
 
 | Model | Checkpoint size (GB) | BERTScore F1 |
 |---|---:|---:|
@@ -123,31 +117,30 @@ I evaluated the two checkpoints and the published [Qwen2.5-7B financial adapter]
 | Dory2.0-4B Financial BF16 | 8.24 | 0.90197 |
 | **Dory2.0-4B Financial Q4-Mixed** | **2.93** | **0.90216** |
 
-The Qwen size is the sum of its four original [BF16 weight files](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main), 15,231,299,640 bytes, excluding the separate adapter. The published adapter was evaluated with the base model loaded in NF4, so this size is not its quantized runtime footprint.
+The Qwen size refers to its original [BF16 weight files](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main), totaling 15,231,299,640 bytes without the adapter. Qwen was evaluated in NF4, so the table compares checkpoint storage, not runtime memory.
 
-The 4B model produces responses with a BERTScore close to the 7B reference, and the quantized checkpoint retains essentially the same score as its BF16 counterpart. BERTScore measures semantic similarity rather than verified factual accuracy; the results do not establish equivalence to the 7B model. Paired confidence intervals and numerical-token metrics are in the [benchmark documentation](https://github.com/pchintar/FinEdge/tree/cpu-trajectory-quantization#results).
+Dory2 achieves nearly the same BERTScore before and after quantization, with scores close to the 7B baseline. This measures semantic similarity rather than factual accuracy. Detailed statistical results and benchmark settings are available [here](https://github.com/pchintar/FinEdge/tree/cpu-trajectory-quantization#results).
 
 ### GPU inference
 
-For both GGUF checkpoints I used an NVIDIA L40S, two recurrence loops, a 4096-token context, and batch/ubatch size 512.
+GPU inference was benchmarked on an NVIDIA L40S with two recurrence loops and a 4096-token context.
 
 | Model | Decode (tokens/s) | Prefill (tokens/s) | Mean latency |
 |---|---:|---:|---:|
 | BF16 | 58.30 | 807.67 | 656 ms |
 | **Q4-Mixed** | **115.99** | **1168.19** | **328 ms** |
 
-Quantization reduces the checkpoint to roughly one-third of its original size and nearly doubles GPU decoding throughput.
+The smaller checkpoint nearly doubles GPU decoding throughput while halving response latency.
 
 ### CPU inference
 
-I also evaluated the checkpoints on an Intel Xeon Gold 6326 using eight threads and 32 validation questions. The context length and loop count were unchanged; the cross-request prompt cache was disabled, and Q4 weight repacking was disabled to reduce peak host memory.
+CPU inference was benchmarked on an Intel Xeon Gold 6326 using eight threads.
 
 | Model | Peak host RAM (GB) | Decode (tokens/s) | Mean latency |
 |---|---:|---:|---:|
 | BF16 | 8.84 | 5.57 | 7.13 s |
 | **Q4-Mixed** | **3.54** | **11.50** | **3.80 s** |
 
-RAM is peak server RSS, not GPU VRAM.
 
 ## Usage
 
