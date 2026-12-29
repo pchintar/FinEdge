@@ -43,11 +43,11 @@ I compared both checkpoints with the published [Qwen2.5-7B financial adapter](ht
 
 | Model | Checkpoint size (GB) | BERTScore F1 |
 |---|---:|---:|
-| Qwen2.5-7B Financial (published adapter) | ~15.2 (BF16 base) | 0.90484 |
+| Qwen2.5-7B Financial (published adapter) | 15.23 (BF16 base) | 0.90484 |
 | Dory2.0-4B Financial BF16 | 8.24 | 0.90197 |
 | **Dory2.0-4B Financial Q4-Mixed** | **2.93** | **0.90216** |
 
-*The Qwen size refers to the original [BF16 base weights](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main), excluding its separate LoRA adapter. For the quality comparison, the original base was loaded in NF4. It is therefore not a measurement of Qwen's quantized file size or runtime memory.*
+*The Qwen size is 15,231,299,640 bytes, summed over the four original [BF16 weight shards](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main), excluding its separate LoRA adapter. For the quality comparison, the original base was loaded in NF4. It is therefore not a measurement of Qwen's quantized file size or runtime memory.*
 
 The smaller model comes close to the 7B baseline on semantic similarity, and quantization leaves its BERTScore essentially unchanged. I would not interpret this as evidence that the 4B model is equivalent to the 7B model across financial tasks.
 

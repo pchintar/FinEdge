@@ -17,13 +17,13 @@ This adapts the trajectory calibration principle of [Quantizing Looped Transform
 
 | Model | BERTScore F1 | Size (GB) | Decode (tok/s) | Prefill (tok/s) | Mean latency |
 |---|---:|---:|---:|---:|---:|
-| Qwen2.5-7B financial adapter (NF4) | 0.904841 | ~15.2 (BF16 base) | — | — | — |
+| Qwen2.5-7B financial adapter (NF4) | 0.904841 | 15.23 (BF16 base) | — | — | — |
 | Dory2-4B Financial BF16 | 0.901973 | 8.24 | 58.30 | 807.67 | 656 ms |
 | Dory2-4B Financial Q4-Mixed | 0.902157 | 2.93 | 115.99 | 1168.19 | 328 ms |
 
 The Q4-Mixed model is 64.5% smaller than the merged BF16 GGUF, decodes 1.99× faster, and has 49.96% lower mean request latency on the L40S. Its paired BERTScore difference versus BF16 is +0.000184 (95% bootstrap CI [−0.001677, +0.002053]); this supports retention within a 0.005 margin, not a statistically significant improvement. Against the 7B financial adapter, the difference is −0.002685 (95% CI [−0.006432, +0.000810]); strict non-inferiority at a 0.005 margin is not established.
 
-All three models used the identical held-out IDs and references, greedy generation with a 300-token limit, and unrescaled RoBERTa-large BERTScore. The GGUF models ran with two loops, a 4096-token context and batch/ubatch 512; the published adapter used the native Transformers NF4 backend. The GPU throughput comparison is between our two GGUF checkpoints only. The Qwen size refers to the original [BF16 base weights](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main), excluding its separate LoRA adapter. For the quality comparison, the original base was loaded in NF4. It is therefore not a measurement of Qwen's quantized file size or runtime memory.
+All three models used the identical held-out IDs and references, greedy generation with a 300-token limit, and unrescaled RoBERTa-large BERTScore. The GGUF models ran with two loops, a 4096-token context and batch/ubatch 512; the published adapter used the native Transformers NF4 backend. The GPU throughput comparison is between our two GGUF checkpoints only. The Qwen size is 15,231,299,640 bytes, summed over the four original [BF16 weight shards](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main), excluding its separate LoRA adapter. For the quality comparison, the original base was loaded in NF4. It is therefore not a measurement of Qwen's quantized file size or runtime memory.
 
 Numeric-token precision/recall were 0.2435/0.2386 (BF16) and 0.2688/0.2538 (Q4-Mixed).
 
