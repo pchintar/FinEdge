@@ -18,50 +18,60 @@ tags:
 
 # Dory2.0-4B-Financial-BF16-GGUF
 
-A merged BF16 GGUF checkpoint of NVIDIA Nemotron Labs Dory2.0-4B, adapted to English financial question answering using supervised LoRA fine-tuning.
+I started this project with a question: how close could a smaller language model get to an existing 7B model on financial question answering? I chose NVIDIA's Dory2.0-4B because its recurrent architecture allows the same model weights to be reused over multiple reasoning steps.
 
-| Property | Value |
-|---|---|
-| Base architecture | Dory2.0-4B, hybrid gated delta product and attention |
-| Parameters | ~4B |
-| File | `Dory2.0-4B-Financial-BF16-GGUF.gguf` |
-| Size | 8.24 GB (8,243,634,720 bytes) |
-| Evaluated loops | 2 |
-| Evaluated context | 4096 tokens |
-| Intended use | Non-commercial research and education |
+This is the **BF16 checkpoint (8.24 GB)** after fine-tuning on the FinLang Investopedia dataset. A [mixed-precision GGUF version](https://huggingface.co/pchintar0512/Dory2.0-4B-Financial-Q4-Mixed-GGUF) is also available for inference with lower memory requirements.
 
 ## Fine-tuning
 
-The model was adapted with answer-only supervised LoRA (rank 16, alpha 32, BF16, one epoch, two recurrence loops, maximum training sequence length 2048) using NVIDIA NeMo AutoModel. The cleaned FinLang Investopedia training split contained 169,959 examples before length filtering. Training used exact-question overlap exclusion and article-group validation; official test articles are not guaranteed article-disjoint. The adapter was merged into the original BF16 checkpoint and exported to GGUF.
+The model was trained using supervised LoRA on the [FinLang Investopedia dataset](https://huggingface.co/datasets/FinLang/investopedia-instruction-tuning-dataset). The training data contains questions and answers on topics ranging from personal finance to investing and business. After cleaning and splitting, 169,959 training examples remained before sequence-length filtering.
 
-## Quantized variant
+| Training setting | Value |
+|---|---|
+| Base model | NVIDIA Nemotron Labs Dory2.0-4B |
+| Method | Answer-only BF16 LoRA |
+| LoRA rank / alpha | 16 / 32 |
+| Epochs | 1 |
+| Recurrence loops | 2 |
+| Maximum sequence length | 2048 |
 
-See the [Q4-Mixed GGUF checkpoint](https://huggingface.co/pchintar0512/Dory2.0-4B-Financial-Q4-Mixed-GGUF) for the smaller variant and quantization details.
+To prevent exact question overlap, test questions were excluded from training and validation was split by article group. The official test split may still share source articles with training. I used NeMo AutoModel to train the adapter, then merged it with the base weights and exported the result to GGUF.
 
 ## Evaluation
 
-256 held-out questions from the prepared FinLang test split, matching all sample IDs and reference answers across models. BERTScore F1 uses RoBERTa-large (unrescaled). Greedy decoding, maximum 300 new tokens. GGUF benchmarks run on a single NVIDIA L40S using two loops, 4096 context, batch/ubatch 512. The Qwen2.5-7B baseline is the published [financial adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora), evaluated through Transformers with NF4; its speed was not compared here.
+I compared both checkpoints with the published [Qwen2.5-7B financial adapter](https://huggingface.co/xczou/qwen2.5-7b-financial-lora) on the same 256 held-out Investopedia questions. All models used greedy decoding, a 300-token generation limit and the same unrescaled RoBERTa-large BERTScore evaluation.
 
-| Model | BERTScore F1 | Size (GB) | Decode (tok/s) | Prefill (tok/s) | Mean latency |
-|---|---:|---:|---:|---:|---:|
-| Qwen2.5-7B financial adapter (NF4) | 0.904841 | — | — | — | — |
-| Dory2-4B Financial BF16 | 0.901973 | 8.24 | 58.30 | 807.67 | 656 ms |
-| Dory2-4B Financial Q4-Mixed | 0.902157 | 2.93 | 115.99 | 1168.19 | 328 ms |
+| Model | Checkpoint size (GB) | BERTScore F1 |
+|---|---:|---:|
+| Qwen2.5-7B Financial (published adapter) | ~15.2 (BF16 base) | 0.90484 |
+| Dory2.0-4B Financial BF16 | 8.24 | 0.90197 |
+| **Dory2.0-4B Financial Q4-Mixed** | **2.93** | **0.90216** |
 
-The Q4-Mixed model is 64.5% smaller than the merged BF16 GGUF, decodes 1.99× faster, and has 49.96% lower mean request latency on the L40S. Its paired BERTScore difference versus BF16 is +0.000184 (95% bootstrap CI [−0.001677, +0.002053]); this supports retention within a 0.005 margin, not a statistically significant improvement. Against the 7B financial adapter, the difference is −0.002685 (95% CI [−0.006432, +0.000810]); strict non-inferiority at a 0.005 margin is not established.
+*The Qwen size refers to the original [BF16 base weights](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/main), excluding its separate LoRA adapter. For the quality comparison, the original base was loaded in NF4. It is therefore not a measurement of Qwen's quantized file size or runtime memory.*
 
-Numeric-token precision/recall: 0.2435/0.2386 (BF16) and 0.2688/0.2538 (Q4-Mixed). These are overlap metrics, not factual accuracy.
+The smaller model comes close to the 7B baseline on semantic similarity, and quantization leaves its BERTScore essentially unchanged. I would not interpret this as evidence that the 4B model is equivalent to the 7B model across financial tasks.
 
-### CPU inference (secondary)
+### GPU performance
 
-32 validation questions on Intel Xeon Gold 6326, 8 threads, 4096 context, two loops, no GPU and cross-request prompt cache disabled. Q4 repacking was disabled.
+The two Dory2 checkpoints were benchmarked on a single NVIDIA L40S, with two loops, a 4096-token context and batch/ubatch size 512.
 
-| Model | Peak server host RSS (GB) | Decode (tok/s) | Mean latency |
+| Model | Decode (tokens/s) | Prefill (tokens/s) | Mean latency |
+|---|---:|---:|---:|
+| BF16 | 58.30 | 807.67 | 656 ms |
+| **Q4-Mixed** | **115.99** | **1168.19** | **328 ms** |
+
+The main benefit of quantization is that the model occupies about a third of the original BF16 storage and generates tokens nearly twice as fast, with similar scores on the held-out questions.
+
+### CPU performance
+
+A separate run used 32 validation questions on an Intel Xeon Gold 6326 (8 threads), with two loops, a 4096-token context and the cross-request prompt cache disabled. Weight repacking was disabled for Q4-Mixed to reduce memory usage.
+
+| Model | Peak host RAM (GB) | Decode (tokens/s) | Mean latency |
 |---|---:|---:|---:|
 | BF16 | 8.84 | 5.57 | 7.13 s |
-| Q4-Mixed | 3.54 | 11.50 | 3.80 s |
+| **Q4-Mixed** | **3.54** | **11.50** | **3.80 s** |
 
-Host RSS is not GPU VRAM. GPU and CPU runs used different hardware and sample counts.
+The CPU measurements report peak server RSS, not GPU VRAM. Detailed statistical results are available in the [benchmark documentation](https://github.com/pchintar/FinEdge/tree/cpu-trajectory-quantization#results).
 
 ## Usage
 
@@ -86,7 +96,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Limitations and licensing
 
-BERTScore measures semantic similarity, not financial correctness. Numerical reasoning and factual reliability remain limited. This model is not validated for personalized advice, investment decisions, or regulated financial workflows. Long-context performance was not evaluated. The OpenMDW-1.1 base license and FinLang CC BY-NC 4.0 dataset license are documented in [LICENSE.md](LICENSE.md). No commercial-use clearance is asserted.
+The evaluation focuses on financial question answering, rather than broader financial reasoning or numerical accuracy. BERTScore compares semantic similarity to reference answers; it does not verify factual correctness. Long-context performance was not evaluated, and the model should not be relied upon for consequential financial decisions.
+
+The original NVIDIA model is licensed under OpenMDW-1.1 and the training dataset under CC BY-NC 4.0. This release is intended for non-commercial research and education; no commercial-use clearance is asserted. See [LICENSE.md](LICENSE.md) for details.
 
 ## References
 
